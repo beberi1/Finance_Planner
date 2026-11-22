@@ -1,0 +1,2682 @@
+const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const presetColors = ["#f44336", "#e91e63", "#9c27b0", "#673ab7", "#3f51b5", "#2196f3", "#03a9f4", "#00bcd4", "#009688", "#4caf50", "#8bc34a", "#cddc39", "#ffeb3b", "#ffc107", "#ff9800", "#ff5722", "#795548", "#9e9e9e", "#607d8b", "#ffffff"];
+
+let state = { theme: 'dark', tags: ["Essentials", "Hardware", "Leisure", "Savings"], years: {}, longTerm: { items: [] }, piggyBanks: [], loans: [], vaultLedger: [], notes: "", history: [], settings: {} };
+
+let pendingImportData = null;
+let hideEmptyMonthTags = false;
+let activeLoansLedgerTab = 'loans';
+
+
+let currentYear = new Date().getFullYear();
+let activeMonth = null;
+let selectedColor = "#4caf50";
+
+let analyticsType = 'bar';
+let draggedDashItemId = null; let draggedDashSourceMonth = null; let draggedPageItemId = null; let draggedPiggyId = null;
+let newEntryTags = [];
+
+let aYearStart = currentYear;
+let aYearEnd = currentYear;
+let aActiveTags = [];
+
+let mergeConflicts = [];
+let mergeImportedData = null;
+
+let analyticsInitialized = false;
+
+function fmt(num) { return Number(Math.round(num + "e2") + "e-2"); }
+function toGEL(amt, curr) { return curr === 'USD' ? amt * (state.settings.usdRate || 2.7) : amt; }
+function fmtCurr(amt, curr) { return curr === 'USD' ? '$' + fmt(amt) : fmt(amt) + '₾'; }
+
+function getFinancialDate() {
+    let sysDate = new Date();
+    let sysYear = sysDate.getFullYear();
+    let sysMonthIdx = sysDate.getMonth();
+
+    if (state.settings.enableSalaryDate && sysDate.getDate() < state.settings.salaryDate) {
+        sysMonthIdx -= 1;
+        if (sysMonthIdx < 0) { sysMonthIdx = 11; sysYear -= 1; }
+    }
+    return { year: sysYear, monthIdx: sysMonthIdx };
+}
+
+function logHistory(itemId, itemName, action, msg) {
+    if (!state.history) state.history = [];
+    state.history.unshift({
+        id: Date.now().toString() + Math.random().toString(36).substr(2, 5),
+        itemId, itemName, action, msg, time: Date.now()
+    });
+    if (state.history.length > 500) state.history.length = 500;
+    autoSave();
+}
+
+function openHistoryModal() {
+    document.getElementById('historyModal').style.display = 'flex';
+    let list = document.getElementById('globalHistoryList');
+    if (!state.history || state.history.length === 0) {
+        list.innerHTML = `<div style="color:#aaa; text-align:center; padding: 20px;">No history recorded yet.</div>`;
+        return;
+    }
+    list.innerHTML = state.history.map(h => {
+        let actColor = h.action === 'ADD' ? '#4caf50' : (h.action === 'DELETE' ? '#f44336' : (h.action === 'ADJUST' ? '#ff9800' : '#2196f3'));
+        return `
+<div class="hist-entry">
+    <div style="flex-grow:1; display:flex; flex-direction:column; justify-content:center;">
+        <div><strong style="color:${actColor}; font-size:0.9em; margin-right:5px;">[${h.action}]</strong> <strong>${h.itemName}</strong>: ${h.msg}</div>
+        <div class="hist-time">${new Date(h.time).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</div>
+    </div>
+    <button class="btn-danger" style="padding: 6px 10px; font-weight:bold; flex-shrink:0;" onclick="deleteHistoryItem('${h.id}')">X</button>
+</div>`;
+    }).join('');
+}
+
+function deleteHistoryItem(id) {
+    state.history = state.history.filter(h => h.id !== id);
+    openHistoryModal();
+    autoSave();
+}
+
+function clearHistory() {
+    if (confirm("Are you sure you want to delete all history logs?")) {
+        state.history = [];
+        openHistoryModal();
+        autoSave();
+    }
+}
+
+// --- 1. Clear History By Exact Date Range ---
+function clearHistoryRange() {
+    let from = document.getElementById('histFromDate').value;
+    let to = document.getElementById('histToDate').value;
+    if (!from || !to) { alert("Please select both 'from' and 'to' dates."); return; }
+
+    let fromDate = new Date(from);
+    let toDate = new Date(to);
+
+    // Make sure the "to" date covers the entire day up to 11:59 PM
+    toDate.setHours(23, 59, 59, 999);
+
+    if (confirm(`Are you sure you want to delete all history logs from ${from} to ${to}?`)) {
+        // Keep logs that happened BEFORE the fromDate OR AFTER the toDate
+        state.history = state.history.filter(h => h.time < fromDate.getTime() || h.time > toDate.getTime());
+        openHistoryModal();
+        autoSave();
+    }
+}
+
+let isResizingFooter = false;
+let startY, startHeight;
+
+function initResizer() {
+    const resizer = document.getElementById('footerResizer');
+    const footer = document.getElementById('pageFooterElem');
+
+    resizer.addEventListener('mousedown', (e) => {
+        isResizingFooter = true;
+        startY = e.clientY;
+        startHeight = footer.offsetHeight;
+        document.body.style.cursor = 'ns-resize';
+        e.preventDefault();
+    });
+
+    // Touch support for resizer
+    resizer.addEventListener('touchstart', (e) => {
+        isResizingFooter = true;
+        startY = e.touches[0].clientY;
+        startHeight = footer.offsetHeight;
+        e.preventDefault();
+    }, { passive: false });
+
+    document.addEventListener('mousemove', (e) => {
+        if (!isResizingFooter) return;
+        let diff = startY - e.clientY;
+        let newHeight = startHeight + diff;
+        if (newHeight < 150) newHeight = 150;
+        if (newHeight > window.innerHeight * 0.8) newHeight = window.innerHeight * 0.8;
+        footer.style.height = newHeight + 'px';
+    });
+
+    // Touch support for resizer
+    document.addEventListener('touchmove', (e) => {
+        if (!isResizingFooter) return;
+        let diff = startY - e.touches[0].clientY;
+        let newHeight = startHeight + diff;
+        if (newHeight < 150) newHeight = 150;
+        if (newHeight > window.innerHeight * 0.8) newHeight = window.innerHeight * 0.8;
+        footer.style.height = newHeight + 'px';
+        e.preventDefault();
+    }, { passive: false });
+
+    document.addEventListener('mouseup', () => {
+        if (isResizingFooter) {
+            isResizingFooter = false;
+            document.body.style.cursor = 'default';
+        }
+    });
+
+    document.addEventListener('touchend', () => {
+        if (isResizingFooter) {
+            isResizingFooter = false;
+        }
+    });
+}
+
+document.addEventListener('input', e => {
+    if (e.target.classList.contains('math-input')) {
+        let val = e.target.value.replace(/[^0-9.\-+*\/xX() ,\n\r]/g, '');
+        if (e.target.value !== val) e.target.value = val;
+    } else if (e.target.classList.contains('num-input')) {
+        let val = e.target.value.replace(/,/g, '.').replace(/[^0-9.\-]/g, '');
+        let parts = val.split('.');
+        if (parts.length > 2) val = parts[0] + '.' + parts.slice(1).join('');
+        if (e.target.value !== val) e.target.value = val;
+    }
+});
+
+document.addEventListener('keydown', function (event) {
+    if ((event.ctrlKey || event.metaKey) && (event.key === 's' || event.key === 'S')) {
+        event.preventDefault();
+        exportJSON();
+        return;
+    }
+    if (event.key === "Escape") {
+        let modals = ['tagsModal', 'settingsModal', 'mergeModal', 'historyModal', 'spendModal', 'depositModal'];
+        modals.forEach(m => {
+            let el = document.getElementById(m);
+            if (el && el.style.display === 'flex') el.style.display = 'none';
+        });
+        if (document.getElementById('analyticsView').style.display === 'flex') closeAnalyticsPage();
+        else if (activeMonth !== null) closeMonthPage();
+    }
+});
+
+function checkEnter(event) { if (event.key === "Enter") addItem(); }
+
+function init() {
+    let saved = localStorage.getItem('financeDataV10');
+    if (saved) { state = { ...state, ...JSON.parse(saved) }; }
+
+    if (!state.settings) state.settings = {};
+    if (state.settings.usdRate === undefined) state.settings.usdRate = 2.7;
+    if (state.settings.enableSalaryDate === undefined) state.settings.enableSalaryDate = false;
+    if (!state.settings.salaryDate) state.settings.salaryDate = 10;
+    if (state.settings.boardLayout === undefined) state.settings.boardLayout = 'grid';
+    if (state.settings.pageLayout === undefined) state.settings.pageLayout = 'view-grid';
+    if (state.settings.gridScroll === undefined) state.settings.gridScroll = false;
+
+    if (!state.history) state.history = [];
+    if (!state.loans) state.loans = [];
+    if (!state.vaultLedger) state.vaultLedger = [];
+    if (state.tags) state.tags.sort((a, b) => a.localeCompare(b));
+
+    currentYear = getFinancialDate().year;
+    if (!state.years[currentYear]) generateYear(currentYear);
+
+    for (let y in state.years) {
+        if (state.years[y].yearlySalary === undefined) state.years[y].yearlySalary = 2000;
+        months.forEach(m => {
+            if (state.years[y][m]) state.years[y][m].items.forEach(i => {
+                if (i.isIncome === undefined) i.isIncome = false;
+                if (typeof i.tag === 'string') { i.tags = [i.tag]; delete i.tag; }
+                if (!i.tags) i.tags = [];
+                if (!i.currency) i.currency = 'GEL';
+                if (!i.subItems) i.subItems = [];
+            });
+        });
+    }
+    if (state.longTerm.items) state.longTerm.items.forEach(i => {
+        if (typeof i.tag === 'string') { i.tags = [i.tag]; delete i.tag; }
+        if (!i.tags) i.tags = [];
+        if (!i.currency) i.currency = 'GEL';
+        if (!i.subItems) i.subItems = [];
+    });
+
+    initResizer();
+    initUI();
+}
+
+function initUI() {
+    changeTheme(state.theme);
+    document.getElementById('themeSelectModal').value = state.theme;
+    document.getElementById('yearDisplay').innerText = currentYear;
+    document.getElementById('quickNotes').value = state.notes;
+
+    initColorPicker();
+    updateTagSelects();
+    renderBoard();
+    renderExtras();
+}
+
+function generateYear(year, targetState = state) {
+    if (!targetState.years[year]) {
+        let prevSal = targetState.years[year - 1] ? targetState.years[year - 1].yearlySalary : 2000;
+        targetState.years[year] = { yearlySalary: prevSal };
+        months.forEach(m => targetState.years[year][m] = { salary: null, items: [] });
+    }
+}
+
+function changeYear(dir) { currentYear += dir; document.getElementById('yearDisplay').innerText = currentYear; if (!state.years[currentYear]) generateYear(currentYear); initUI(); }
+function changeTheme(th) { state.theme = th; document.body.setAttribute('data-theme', th); autoSave(); }
+function updateNotes(val) { state.notes = val; autoSave(); }
+
+function openSettingsModal() {
+    document.getElementById('usdRateSetting').value = state.settings.usdRate || 2.7;
+    document.getElementById('enableSalaryDateSetting').checked = state.settings.enableSalaryDate;
+    document.getElementById('salaryDateSetting').value = state.settings.salaryDate || 10;
+    document.getElementById('themeSelectModal').value = state.theme;
+
+    document.getElementById('settingsYearHighlight').innerText = currentYear;
+    document.getElementById('yearlySalarySetting').value = state.years[currentYear].yearlySalary;
+
+    document.getElementById('boardLayoutSetting').value = state.settings.boardLayout;
+    document.getElementById('pageLayoutSetting').value = state.settings.pageLayout;
+    document.getElementById('gridScrollSetting').checked = state.settings.gridScroll;
+
+    document.getElementById('settingsModal').style.display = 'flex';
+}
+
+function saveSettings() {
+    state.settings.usdRate = parseFloat(document.getElementById('usdRateSetting').value) || 2.7;
+    state.settings.enableSalaryDate = document.getElementById('enableSalaryDateSetting').checked;
+    state.settings.salaryDate = parseInt(document.getElementById('salaryDateSetting').value) || 10;
+
+    state.settings.boardLayout = document.getElementById('boardLayoutSetting').value;
+    state.settings.pageLayout = document.getElementById('pageLayoutSetting').value;
+    state.settings.gridScroll = document.getElementById('gridScrollSetting').checked;
+
+    let parsedSalary = parseFloat(document.getElementById('yearlySalarySetting').value);
+    if (!isNaN(parsedSalary)) {
+        state.years[currentYear].yearlySalary = parsedSalary;
+    }
+
+    document.getElementById('settingsModal').style.display = 'none';
+
+    if (activeMonth) renderPageItems();
+    renderBoard(); renderExtras(); autoSave();
+}
+
+function parseCostExpression(raw) {
+    if (raw === null || raw === undefined) return 0;
+    if (typeof raw === 'number') return isNaN(raw) ? 0 : raw;
+    let s = String(raw).trim();
+    if (!s) return 0;
+    s = s.replace(/[₾$]/g, '').trim();
+    if (!s) return 0;
+
+    s = s.replace(/[\u2212\u2013\u2014]/g, '-').replace(/[xX\u00d7]/g, '*');
+
+    if (!/[+\-*\/()]/.test(s)) {
+        let parts = s.split(/[\s,\n\r]+/).filter(p => p.length > 0);
+        if (parts.length > 1) {
+            let sum = 0;
+            let foundAny = false;
+            for (let p of parts) {
+                let num = parseFloat(p);
+                if (!isNaN(num)) {
+                    sum += num;
+                    foundAny = true;
+                }
+            }
+            if (foundAny) return fmt(sum);
+        } else if (parts.length === 1) {
+            let num = parseFloat(parts[0]);
+            return isNaN(num) ? 0 : fmt(num);
+        }
+    }
+
+    let normalized = s.replace(/[\n\r,]+/g, ' + ');
+    normalized = normalized.replace(/(\d)\s+(\d)/g, '$1 + $2');
+    normalized = normalized.replace(/\s+/g, ' ');
+
+    if (/[^0-9.\-+*\/()\s]/.test(normalized)) {
+        return parseFloat(s) || 0;
+    }
+
+    try {
+        let evalStr = normalized.replace(/[+\-*\/]+\s*$/, '').trim();
+        if (!evalStr) return parseFloat(s) || 0;
+        let res = Function('"use strict"; return (' + evalStr + ')')();
+        if (typeof res === 'number' && !isNaN(res) && isFinite(res)) {
+            return fmt(res);
+        }
+    } catch (err) {
+    }
+    return parseFloat(s) || 0;
+}
+
+function extractNumbersAndSum(text) {
+    if (!text) return { count: 0, sum: 0, numbers: [] };
+    let lines = text.split(/[\n\r]+/);
+    let allNums = [];
+    let total = 0;
+    lines.forEach(line => {
+        let trimmed = line.trim();
+        if (!trimmed) return;
+        let lineVal = parseCostExpression(trimmed);
+        if (lineVal !== 0 || trimmed === '0') {
+            allNums.push(lineVal);
+            total += lineVal;
+        }
+    });
+    return { count: allNums.length, sum: fmt(total), numbers: allNums };
+}
+
+function updateSubCostPreview(itemId) {
+    let input = document.getElementById(`subCost-${itemId}`);
+    let prev = document.getElementById(`subCostPreview-${itemId}`);
+    if (!input || !prev) return;
+    let val = input.value.trim();
+    if (/[+\-*\/xX()]/.test(val) || /[\s,]+/.test(val)) {
+        let computed = parseCostExpression(val);
+        prev.style.display = 'block';
+        prev.innerText = `= ${computed}₾`;
+    } else {
+        prev.style.display = 'none';
+        prev.innerText = '';
+    }
+}
+
+function toggleSumHelper(itemId) {
+    let el = document.getElementById(`sumHelperDrawer-${itemId}`);
+    if (!el) return;
+    let isHidden = el.style.display === 'none' || !el.style.display;
+    el.style.display = isHidden ? 'block' : 'none';
+    if (isHidden) {
+        let txt = document.getElementById(`sumHelperText-${itemId}`);
+        if (txt) {
+            let cur = document.getElementById(`subCost-${itemId}`).value.trim();
+            if (cur && !txt.value) txt.value = cur;
+            txt.focus();
+            updateSumHelperPreview(itemId);
+        }
+    }
+}
+
+function updateSumHelperPreview(itemId) {
+    let txt = document.getElementById(`sumHelperText-${itemId}`);
+    let stats = document.getElementById(`sumHelperStats-${itemId}`);
+    if (!txt || !stats) return;
+    let res = extractNumbersAndSum(txt.value);
+    stats.innerText = `Total: ${res.sum}₾ (${res.count} ${res.count === 1 ? 'number' : 'numbers'})`;
+}
+
+function applySumHelperToSubCost(itemId) {
+    let txt = document.getElementById(`sumHelperText-${itemId}`);
+    let target = document.getElementById(`subCost-${itemId}`);
+    if (!txt || !target) return;
+    let res = extractNumbersAndSum(txt.value);
+    target.value = res.sum;
+    updateSubCostPreview(itemId);
+    toggleSumHelper(itemId);
+    target.focus();
+}
+
+function updateTypePlaceholder() {
+    let t = document.getElementById('itemType').value;
+    document.getElementById('itemCost').placeholder = t === 'income' ? 'Amt' : 'Cost';
+}
+
+
+function renderTopStats() {
+    let container = document.getElementById('topStatsCircles');
+    if (!container) return;
+
+    let fDate = getFinancialDate();
+    let currentM = months[fDate.monthIdx];
+    let currentY = fDate.year;
+
+    // Update Header title
+    let titleEl = document.getElementById('topStatsHeaderTitle');
+    if (titleEl) {
+        titleEl.innerText = `Financial Pulse · ${currentM} ${currentY}`;
+    }
+
+    if (!state.years[currentY]) generateYear(currentY);
+    let mData = state.years[currentY][currentM] || { salary: null, items: [] };
+    let sal = mData.salary !== null ? mData.salary : (state.years[currentY].yearlySalary || 2000);
+
+    // --- Circle 1: Real cash remaining right now from salary in this month ---
+    let incsDone = mData.items.filter(i => i.isIncome && i.done);
+    let expsDone = mData.items.filter(i => !i.isIncome && i.done);
+    let actualExtraInc = incsDone.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
+    let actualSpent = expsDone.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
+    let actualRemaining = fmt(sal + actualExtraInc - actualSpent);
+
+    let allExps = mData.items.filter(i => !i.isIncome);
+    let plannedSpent = allExps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
+
+    let cashPct = sal > 0 ? Math.max(0, Math.min(100, (actualRemaining / sal) * 100)) : (actualRemaining >= 0 ? 100 : 0);
+    let cashIsPositive = actualRemaining >= 0;
+
+    // --- Circle 2: Piggy bank planned investments in that month ---
+    let totalMonthlyPiggyPlan = fmt(state.piggyBanks.reduce((s, p) => s + (p.monthlyPlan || 0), 0));
+    let piggyDeposited = fmt(mData.items.filter(i => !i.isIncome && i.done && (i.tags.includes("Piggy Bank") || i.tags.includes("Savings") || i.tags.includes("Savings Transfer"))).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let piggyPct = totalMonthlyPiggyPlan > 0 ? Math.min(100, (piggyDeposited / totalMonthlyPiggyPlan) * 100) : (state.piggyBanks.length > 0 ? 100 : 0);
+
+    // --- Circle 3: Long term plans done rate ---
+    let lt = state.longTerm || { items: [] };
+    let ltExps = (lt.items || []).filter(i => !i.isIncome);
+    let totalLTCost = fmt(ltExps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let doneLTCost = fmt(ltExps.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let ltDoneCount = ltExps.filter(i => i.done).length;
+    let ltTotalCount = ltExps.length;
+    let ltDoneRate = totalLTCost > 0 ? Math.round((doneLTCost / totalLTCost) * 100) : (ltTotalCount > 0 ? Math.round((ltDoneCount / ltTotalCount) * 100) : 100);
+
+    // SVG Circle parameters: r=50, C = 2 * PI * 50 ≈ 314.16
+    const C = 314.16;
+    const makeSvgCircle = (pct, gradId, gradColors, centerVal, centerSub) => {
+        let clamped = Math.max(0, Math.min(100, Math.abs(pct)));
+        let offset = C - (clamped / 100) * C;
+        return `
+        <div class="hero-circle-svg-wrapper">
+            <svg width="130" height="130" viewBox="0 0 130 130">
+                <defs>
+                    <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+                        <stop offset="0%" stop-color="${gradColors[0]}" />
+                        <stop offset="100%" stop-color="${gradColors[1]}" />
+                    </linearGradient>
+                </defs>
+                <circle cx="65" cy="65" r="50" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10" />
+                <circle cx="65" cy="65" r="50" fill="none" stroke="url(#${gradId})" stroke-width="10"
+                    stroke-linecap="round"
+                    stroke-dasharray="${C}"
+                    stroke-dashoffset="${offset}"
+                    transform="rotate(-90 65 65)"
+                    style="transition: stroke-dashoffset 0.6s ease;" />
+            </svg>
+            <div class="hero-circle-center-text">
+                <span class="hero-circle-val">${centerVal}</span>
+                <span class="hero-circle-sub">${centerSub}</span>
+            </div>
+        </div>`;
+    };
+
+    // Circle 1: Cash Remaining
+    let grad1Colors = cashIsPositive ? ['#34d399', '#059669'] : ['#f87171', '#dc2626'];
+    let circle1Svg = makeSvgCircle(cashPct, 'gradCash', grad1Colors, `${actualRemaining}₾`, cashIsPositive ? `${cashPct.toFixed(0)}% Left` : 'Over Budget');
+
+    // Circle 2: Piggy Bank Investments
+    let grad2Colors = ['#38bdf8', '#2563eb'];
+    let circle2Svg = makeSvgCircle(piggyPct > 0 ? piggyPct : 100, 'gradPiggy', grad2Colors, `${totalMonthlyPiggyPlan}₾`, totalMonthlyPiggyPlan > 0 ? (piggyDeposited > 0 ? `${piggyDeposited}₾ Saved` : 'Goal / Mo') : 'No Vaults');
+
+    // Circle 3: Long Term Done Rate
+    let grad3Colors = ['#c084fc', '#9333ea'];
+    let circle3Svg = makeSvgCircle(ltDoneRate, 'gradLT', grad3Colors, `${ltDoneRate}%`, `${doneLTCost}₾ / ${totalLTCost}₾`);
+
+    container.innerHTML = `
+    <!-- Card 1: Real Remaining Cash -->
+    <div class="top-stat-hero-card" style="border-top: 4px solid ${cashIsPositive ? '#10b981' : '#ef4444'};">
+        <div class="hero-card-title">
+            <span>💵</span>
+            <span>Real Remaining Cash</span>
+        </div>
+        ${circle1Svg}
+        <div class="hero-card-desc">
+            From <strong>${sal}₾</strong> salary in ${currentM}
+            <div style="font-size:0.9em; color:#aaa; margin-top:2px;">Spent: <strong>${actualSpent}₾</strong> · Planned: ${plannedSpent}₾</div>
+        </div>
+    </div>
+
+    <!-- Card 2: Piggy Bank Planned Investments -->
+    <div class="top-stat-hero-card" style="border-top: 4px solid #3b82f6;">
+        <div class="hero-card-title">
+            <span>🐖</span>
+            <span>Piggy Planned Investments</span>
+        </div>
+        ${circle2Svg}
+        <div class="hero-card-desc">
+            ${totalMonthlyPiggyPlan > 0 ? `Target: <strong>${totalMonthlyPiggyPlan}₾/mo</strong> across ${state.piggyBanks.length} vaults` : `No active monthly goals set in vaults`}
+            <div style="font-size:0.9em; color:#aaa; margin-top:2px;">Deposited this month: <strong>${piggyDeposited}₾</strong></div>
+        </div>
+    </div>
+
+    <!-- Card 3: Long Term Plans Done Rate -->
+    <div class="top-stat-hero-card" style="border-top: 4px solid #a855f7;">
+        <div class="hero-card-title">
+            <span>🎯</span>
+            <span>Long Term Done Rate</span>
+        </div>
+        ${circle3Svg}
+        <div class="hero-card-desc">
+            <strong>${ltDoneCount} of ${ltTotalCount}</strong> items paid & finished
+            <div style="font-size:0.9em; color:#aaa; margin-top:2px;">Completed: <strong>${doneLTCost}₾</strong> of ${totalLTCost}₾ total</div>
+        </div>
+    </div>`;
+}
+
+function renderBoard() {
+    const board = document.getElementById('board');
+    board.innerHTML = '';
+    board.className = 'board-' + state.settings.boardLayout;
+
+    if (state.settings.boardLayout === 'grid' && state.settings.gridScroll) {
+        board.classList.add('scrollable-items');
+    } else {
+        board.classList.remove('scrollable-items');
+    }
+
+    let fDate = getFinancialDate();
+
+    months.forEach(month => {
+        let mData = state.years[currentYear][month];
+        let sal = mData.salary !== null ? mData.salary : state.years[currentYear].yearlySalary;
+
+        let incomes = mData.items.filter(i => i.isIncome); let expenses = mData.items.filter(i => !i.isIncome);
+        let plannedIncome = fmt(incomes.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+        let actualIncome = fmt(incomes.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+        let plannedSpent = fmt(expenses.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+        let actualSpent = fmt(expenses.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+
+        let plannedRem = fmt(sal + plannedIncome - plannedSpent); let actualRem = fmt(sal + actualIncome - actualSpent);
+
+        let isCurrentMonth = (currentYear === fDate.year && month === months[fDate.monthIdx]);
+
+        let col = document.createElement('div');
+        col.className = 'month-col';
+        if (isCurrentMonth) {
+            col.style.cssText = `border: 2px solid var(--accent); box-shadow: 0 0 12px rgba(76, 175, 80, 0.4);`;
+        }
+
+        col.onclick = () => openMonthPage(month);
+        col.ondragover = (e) => e.preventDefault(); col.ondrop = (e) => dropToMonth(e, month);
+        let mathString = plannedIncome > 0 ? `Budget: ${sal} + ${plannedIncome} - ${plannedSpent} = <strong class="${plannedRem >= 0 ? 'pos' : 'neg'}">${plannedRem}₾</strong>` : `Planned: ${sal} - ${plannedSpent} = <strong class="${plannedRem >= 0 ? 'pos' : 'neg'}">${plannedRem}₾</strong>`;
+
+        let incHtml = incomes.map(item => `
+    <div class="dash-item ${item.done ? 'done' : ''}" style="border-color: ${item.color}" 
+         onclick="event.stopPropagation();" draggable="true" ondragstart="dashDragStart(event, '${item.id}', '${month}'); event.stopPropagation();"
+         ondragover="event.preventDefault();" ondrop="dashDropOnItem(event, '${item.id}', '${month}');">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="color: var(--accent);">➕ ${item.name} (${fmtCurr(item.cost * item.qty, item.currency)})</span>
+            <input type="checkbox" ${item.done ? 'checked' : ''} onchange="toggleDone('${month}', '${item.id}'); event.stopPropagation();">
+        </div>
+    </div>`).join('');
+
+        let expHtml = expenses.map(item => `
+    <div class="dash-item ${item.done ? 'done' : ''}" style="border-color: ${item.color}" 
+         onclick="event.stopPropagation();" draggable="true" ondragstart="dashDragStart(event, '${item.id}', '${month}'); event.stopPropagation();"
+         ondragover="event.preventDefault();" ondrop="dashDropOnItem(event, '${item.id}', '${month}');">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span>${item.name} (${fmtCurr(item.cost * item.qty, item.currency)})</span>
+            <input type="checkbox" ${item.done ? 'checked' : ''} onchange="toggleDone('${month}', '${item.id}'); event.stopPropagation();">
+        </div>
+    </div>`).join('');
+
+        let combinedHtml = '';
+        if (incomes.length > 0) combinedHtml += `<div class="dash-section-title" style="color:var(--accent);">INCOME</div>` + incHtml;
+        if (expenses.length > 0) combinedHtml += `<div class="dash-section-title" style="color:#aaa; border-top:1px dashed var(--border); margin-top:5px;">EXPENSES</div>` + expHtml;
+
+        let badgeHtml = isCurrentMonth ? `<span style="background:var(--accent); color:white; font-size:0.65em; padding:2px 8px; border-radius:12px; position:absolute; top:-12px; right:15px; font-weight:bold; box-shadow: 0 2px 5px rgba(0,0,0,0.5);">CURRENT</span>` : '';
+
+        let budgetBarPct = sal > 0 ? Math.max(0, Math.min(100, (actualRem / sal) * 100)) : (actualRem >= 0 ? 100 : 0);
+        let barColor;
+        if (budgetBarPct > 60) barColor = '#4caf50';
+        else if (budgetBarPct > 40) barColor = '#8bc34a';
+        else if (budgetBarPct > 25) barColor = '#ff9800';
+        else if (budgetBarPct > 10) barColor = '#ff5722';
+        else barColor = '#f44336';
+
+        col.innerHTML = `
+    ${badgeHtml}
+    <div class="month-header"><strong style="font-size: 1.2em;">${month}</strong><button onclick="openMonthPage('${month}'); event.stopPropagation();">Edit / Add</button></div>
+    <div class="summary-top">${mathString}</div>
+    <div class="budget-bar-outer" title="Budget: ${budgetBarPct.toFixed(0)}% remaining"><div class="budget-bar-inner" style="width:${budgetBarPct}%; background:${barColor};"></div></div>
+    <div class="items-container" id="col-${month}">${combinedHtml}</div>
+    <div class="summary-bottom">Real Remaining: <strong class="${actualRem >= 0 ? 'pos' : 'neg'}">${actualRem}₾</strong></div>
+`;
+        board.appendChild(col);
+    });
+    renderTopStats();
+    autoSave();
+}
+
+function renderExtras() {
+    let lt = state.longTerm; let incomes = lt.items.filter(i => i.isIncome); let expenses = lt.items.filter(i => !i.isIncome);
+    let ltPlanned = fmt(expenses.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let ltFinished = fmt(expenses.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let incText = incomes.length > 0 ? ` (+${fmt(incomes.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0))}₾ Inc)` : '';
+
+    document.getElementById('longTermBox').onclick = () => openMonthPage('LongTerm');
+    document.getElementById('longTermBox').innerHTML = `
+<div class="month-header"><strong style="font-size: 1.2em;">Long Term Plans</strong><button onclick="openMonthPage('LongTerm'); event.stopPropagation();">Edit / Add</button></div>
+<div class="summary-top">Total Planned Costs: <strong>${ltPlanned}₾</strong> ${incText}</div>
+<div class="items-container" ondragover="event.preventDefault()" ondrop="dropToMonth(event, 'LongTerm')">
+    ${lt.items.map(item => `
+        <div class="dash-item ${item.done ? 'done' : ''}" style="border-color: ${item.color}" onclick="event.stopPropagation();" draggable="true" ondragstart="dashDragStart(event, '${item.id}', 'LongTerm'); event.stopPropagation();" ondragover="event.preventDefault()" ondrop="dashDropOnItem(event, '${item.id}', 'LongTerm');">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span style="color: ${item.isIncome ? 'var(--accent)' : 'inherit'};">${item.isIncome ? '➕' : ''} ${item.name} (${fmtCurr(item.cost * item.qty, item.currency)})</span>
+                <input type="checkbox" ${item.done ? 'checked' : ''} onchange="toggleDone('LongTerm', '${item.id}'); event.stopPropagation();">
+            </div>
+        </div>`).join('')}
+</div>
+<div class="summary-bottom">Finished (Paid) Costs: <strong class="pos">${ltFinished}₾</strong></div>
+`;
+
+    let totalPlanMonthly = fmt(state.piggyBanks.reduce((s, p) => s + (p.monthlyPlan || 0), 0));
+    let monthlyPlanHtml = totalPlanMonthly > 0 ? `<span style="font-size:0.85em; color:#aaa; margin-left: 10px;">(Goal: ${totalPlanMonthly}₾/mo)</span>` : '';
+
+    document.getElementById('piggyBox').innerHTML = `
+<div class="month-header" style="border-bottom: 1px dashed var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+    <div><strong style="font-size: 1.2em;">Personal Piggy Banks ${monthlyPlanHtml}</strong></div>
+    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+        <button class="btn-secondary" style="padding:4px 8px; font-size:0.82em; background:rgba(33,150,243,0.15); border:1px solid #2196f3; color:var(--text);" onclick="openLoansLedgerModal()">📋 Loans & Ledger</button>
+        <button class="btn-secondary" style="padding:4px 8px; font-size:0.82em; background:rgba(156,39,176,0.15); border:1px solid #9c27b0; color:var(--text);" onclick="openLoanModal()">💳 Take Loan</button>
+        <button class="btn-secondary" style="padding:4px 8px; font-size:0.82em; background:rgba(76,175,80,0.2); border:1px solid var(--accent); color:var(--text);" onclick="openDepositModal()">🏦 Deposit</button>
+    </div>
+</div>
+<div style="padding:15px; display:flex; flex-direction:column; gap:12px; flex-grow:1; overflow-y:auto;">
+    ${state.piggyBanks.map(p => {
+        let mPlan = p.monthlyPlan || 0;
+        let tMonths = p.targetMonths || 0;
+        let tGoal = p.targetGoal || (mPlan * (tMonths || 1));
+        let goalBoxHtml = '';
+        if (mPlan > 0) {
+            if (tMonths > 0) {
+                let projectedTotal = fmt(mPlan * tMonths);
+                let monthsSaved = mPlan > 0 ? (p.balance / mPlan) : 0;
+                let monthsRemaining = Math.max(0, Math.ceil(tMonths - monthsSaved));
+                let progPct = Math.min(100, (p.balance / (tGoal || projectedTotal || 1)) * 100);
+                goalBoxHtml = `
+                <div class="piggy-goal-box">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
+                        <span>🎯 <strong>${tMonths} Months Plan:</strong> ${mPlan}₾ / mo</span>
+                        <span class="piggy-goal-badge">🏁 Final Month ${tMonths} Target: <strong>${projectedTotal}₾</strong></span>
+                    </div>
+                    <div class="piggy-goal-progress-bar">
+                        <div class="piggy-goal-progress-fill" style="width:${progPct}%;"></div>
+                    </div>
+                    <div style="display:flex; justify-content:space-between; font-size:0.8em; color:#aaa; margin-top:4px;">
+                        <span>Current Balance: <strong>${fmt(p.balance)}₾</strong> (${progPct.toFixed(0)}%)</span>
+                        <span>${monthsRemaining > 0 ? `⏳ ${monthsRemaining} month${monthsRemaining !== 1 ? 's' : ''} left` : '🎉 Goal Reached!'}</span>
+                    </div>
+                </div>`;
+            } else {
+                goalBoxHtml = `<div style="font-size:0.85em; color:#aaa; margin-top:2px;">Plan: ${mPlan}₾ / mo</div>`;
+            }
+        }
+
+        return `
+        <div style="background:var(--card); padding:14px; border-radius:8px; border-left:6px solid ${p.color}; border:1px solid var(--border); display:flex; flex-direction:column; gap:8px; cursor:grab;"
+             draggable="true" ondragstart="piggyDragStart(event, '${p.id}')" ondragover="event.preventDefault()" ondrop="piggyDrop(event, '${p.id}')">
+            ${p.isEditing ? `
+                <div style="display:flex; flex-direction:column; gap:8px; width:100%;">
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <input type="text" id="piggyName-${p.id}" value="${p.name}" placeholder="Vault Name" style="flex-grow:1; min-width: 120px;">
+                        <input type="color" id="piggyColor-${p.id}" value="${p.color}" style="padding:0; width:30px; height:30px; cursor:pointer; border:none; background:transparent;">
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <input type="number" class="num-input" id="piggyPlan-${p.id}" value="${p.monthlyPlan || ''}" placeholder="Plan ₾/mo" style="width:90px;" oninput="calcPiggyGoalEdit('${p.id}')">
+                        <input type="number" class="num-input" id="piggyMonths-${p.id}" value="${p.targetMonths || ''}" placeholder="Duration (months)" style="width:120px;" oninput="calcPiggyGoalEdit('${p.id}')">
+                        <input type="number" class="num-input" id="piggyGoal-${p.id}" value="${p.targetGoal || ''}" placeholder="Target Goal (₾)" style="width:110px;">
+                        <button onclick="savePiggy('${p.id}')" style="margin-left:auto;">Save</button>
+                        <button class="btn-secondary" onclick="togglePiggyEdit('${p.id}')">Cancel</button>
+                    </div>
+                </div>
+            ` : `
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                    <div style="flex-grow:1; min-width: 80px;">
+                        <strong style="font-size:1.15em;">${p.name}</strong>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:12px; margin-left:auto;">
+                        <div style="font-size:1.35em; font-weight:bold; color:var(--accent); white-space:nowrap;">${fmt(p.balance)}₾</div>
+                        <div style="display:flex; gap:4px; align-items:center;">
+                            <input type="text" class="num-input" id="piggyVal-${p.id}" placeholder="₾" style="width:65px;">
+                            <button class="btn-secondary" style="background:#2196f3; color:white; font-weight:bold;" onclick="spendFromPiggy('${p.id}')">🛒 Spend</button>
+                            <button onclick="updatePiggy('${p.id}', 1)">+</button>
+                            <button class="btn-danger" onclick="updatePiggy('${p.id}', -1)">-</button>
+                            <button class="btn-secondary" style="margin-left:2px;" onclick="togglePiggyEdit('${p.id}')">✏️</button>
+                            <button class="btn-danger" onclick="deletePiggy('${p.id}')">X</button>
+                        </div>
+                    </div>
+                </div>
+                ${goalBoxHtml}
+            `}
+        </div>`;
+    }).join('')}
+    <div style="margin-top:auto; border-top:1px dashed var(--border); padding-top:15px; display:flex; gap:10px; flex-wrap:wrap;">
+        <input type="text" id="newPiggyName" placeholder="New Piggy Bank Name" style="flex-grow:1; min-width:140px;" onkeydown="if(event.key==='Enter') addPiggy()">
+        <input type="number" id="newPiggyPlan" placeholder="Plan ₾/mo" style="width:90px;" class="num-input">
+        <input type="number" id="newPiggyMonths" placeholder="Months" style="width:75px;" class="num-input">
+        <button onclick="addPiggy()">Create Vault</button>
+    </div>
+</div>
+`;
+}
+
+let currentSpendPiggyId = null;
+
+function spendFromPiggy(id) {
+    let b = state.piggyBanks.find(p => p.id === id);
+    if (!b) return;
+    currentSpendPiggyId = id;
+
+    document.getElementById('spendModalPiggyName').innerText = b.name;
+    document.getElementById('spendModalPiggyBal').innerText = fmt(b.balance);
+    document.getElementById('spendModalItemName').value = '';
+    document.getElementById('spendModalCost').value = '';
+
+    document.getElementById('spendModal').style.display = 'flex';
+    setTimeout(() => document.getElementById('spendModalItemName').focus(), 100);
+}
+
+function confirmPiggySpend() {
+    let b = state.piggyBanks.find(p => p.id === currentSpendPiggyId);
+    if (!b) return;
+
+    let itemName = document.getElementById('spendModalItemName').value.trim();
+    let cost = parseFloat(document.getElementById('spendModalCost').value);
+
+    if (!itemName) { alert("Please enter what you are buying."); return; }
+    if (isNaN(cost) || cost <= 0) { alert("Please enter a valid amount."); return; }
+    if (cost > b.balance) {
+        if (!confirm(`Warning: This is more than your available balance of ${fmt(b.balance)}₾. Continue anyway?`)) return;
+    }
+
+    b.balance = fmt(b.balance - cost);
+    logHistory(b.id, b.name, 'ADJUST', `Spent ${cost}₾ on ${itemName}`);
+
+    let fDate = getFinancialDate();
+    let targetMonth = months[fDate.monthIdx];
+    let targetYear = fDate.year;
+    if (!state.years[targetYear]) generateYear(targetYear);
+
+    let itemsArr = state.years[targetYear][targetMonth].items;
+
+    if (!state.tags.includes("Savings Transfer")) state.tags.push("Savings Transfer");
+    if (!state.tags.includes("Piggy Purchase")) state.tags.push("Piggy Purchase");
+    if (!state.tags.includes("Piggy Bank")) state.tags.push("Piggy Bank");
+
+    let existingExp = itemsArr.find(i => !i.isIncome && i.name === b.name && (i.tags.includes("Piggy Purchase") || i.tags.includes("Piggy Bank")));
+
+    if (existingExp) {
+        existingExp.subItems.push({ name: itemName, cost: cost });
+        existingExp.cost = fmt(existingExp.cost + cost);
+        logHistory(existingExp.id, existingExp.name, 'EDIT', `Added sub-item: ${itemName} (${cost}₾)`);
+    } else {
+        let newExp = {
+            id: Date.now().toString() + "E", name: b.name,
+            cost: cost, qty: 1, tags: ["Piggy Purchase", "Piggy Bank"], color: b.color,
+            done: true, isEditing: false, isIncome: false, currency: 'GEL',
+            subItems: [{ name: itemName, cost: cost }]
+        };
+        itemsArr.push(newExp);
+        logHistory(newExp.id, newExp.name, 'ADD', `Created Piggy Purchase item with sub-item: ${itemName}`);
+    }
+
+    let incName = `Transfer from ${b.name}`;
+    let existingInc = itemsArr.find(i => i.isIncome && i.name === incName && i.tags.includes("Savings Transfer"));
+
+    if (existingInc) {
+        existingInc.cost = fmt(existingInc.cost + cost);
+    } else {
+        let newInc = {
+            id: Date.now().toString() + "I", name: incName,
+            cost: cost, qty: 1, tags: ["Savings Transfer"], color: b.color,
+            done: true, isEditing: false, isIncome: true, currency: 'GEL', subItems: []
+        };
+        itemsArr.push(newInc);
+    }
+
+    state.tags.sort((a, b) => a.localeCompare(b));
+    updateTagSelects();
+
+    document.getElementById('spendModal').style.display = 'none';
+
+    renderExtras();
+    renderBoard();
+    if (activeMonth === targetMonth) renderPageItems();
+    autoSave();
+}
+
+function openDepositModal(sourceMonth, targetPiggyId) {
+    let fDate = getFinancialDate();
+    let defMonth = sourceMonth || (activeMonth && activeMonth !== 'LongTerm' ? activeMonth : months[fDate.monthIdx]);
+
+    let monthSel = document.getElementById('depositModalMonth');
+    monthSel.innerHTML = months.map(m => `<option value="${m}" ${m === defMonth ? 'selected' : ''}>${m} ${currentYear}</option>`).join('');
+
+    let piggySel = document.getElementById('depositModalPiggySelect');
+    let noBox = document.getElementById('depositModalNoPiggies');
+    let formBox = document.getElementById('depositModalForm');
+
+    if (!state.piggyBanks || state.piggyBanks.length === 0) {
+        noBox.style.display = 'block';
+        formBox.style.display = 'none';
+    } else {
+        noBox.style.display = 'none';
+        formBox.style.display = 'flex';
+        piggySel.innerHTML = state.piggyBanks.map(p => `
+            <option value="${p.id}" ${p.id === targetPiggyId ? 'selected' : ''}>${p.name} (Balance: ${fmt(p.balance)}₾)</option>
+        `).join('');
+        updateDepositPiggyPreview();
+    }
+
+    document.getElementById('depositModalAmount').value = '';
+    document.getElementById('depositModalNote').value = '';
+    document.getElementById('depositAmountPreview').innerText = '';
+
+    let modal = document.getElementById('depositModal');
+    modal.style.display = 'flex';
+    setTimeout(() => {
+        let amtInput = document.getElementById('depositModalAmount');
+        if (amtInput && formBox.style.display !== 'none') amtInput.focus();
+    }, 100);
+}
+
+function closeDepositModal() {
+    let m = document.getElementById('depositModal');
+    if (m) m.style.display = 'none';
+}
+
+function updateDepositPiggyPreview() {
+    let selId = document.getElementById('depositModalPiggySelect').value;
+    let p = (state.piggyBanks || []).find(x => x.id === selId);
+    if (!p) return;
+    document.getElementById('depositPiggyCurBal').innerText = fmt(p.balance);
+    document.getElementById('depositPiggyGoalText').innerText = p.monthlyPlan ? `Monthly Goal: ${p.monthlyPlan}₾` : '';
+}
+
+function updateDepositAmountPreview() {
+    let input = document.getElementById('depositModalAmount');
+    let prev = document.getElementById('depositAmountPreview');
+    if (!input || !prev) return;
+    let val = input.value.trim();
+    if (/[+\-*\/xX()]/.test(val) || /[\s,]+/.test(val)) {
+        let computed = parseCostExpression(val);
+        prev.innerText = `= ${computed}₾`;
+    } else {
+        prev.innerText = '';
+    }
+}
+
+function quickCreatePiggy() {
+    let n = document.getElementById('quickPiggyName').value.trim();
+    if (!n) return;
+    let newId = Date.now().toString();
+    state.piggyBanks.push({ id: newId, name: n, balance: 0, monthlyPlan: null, color: selectedColor, isEditing: false });
+    logHistory(newId, n, 'ADD', `Created Piggy Bank`);
+    renderExtras(); autoSave();
+    document.getElementById('quickPiggyName').value = '';
+    openDepositModal(document.getElementById('depositModalMonth').value, newId);
+}
+
+function confirmPiggyDeposit() {
+    let piggyId = document.getElementById('depositModalPiggySelect').value;
+    let b = state.piggyBanks.find(p => p.id === piggyId);
+    if (!b) { alert("Please select a piggy bank."); return; }
+
+    let targetMonth = document.getElementById('depositModalMonth').value;
+    if (!targetMonth) { alert("Please select a source month."); return; }
+
+    let amtRaw = document.getElementById('depositModalAmount').value;
+    let amount = parseCostExpression(amtRaw);
+    if (isNaN(amount) || amount <= 0) {
+        alert("Please enter a valid deposit amount.");
+        return;
+    }
+
+    let note = document.getElementById('depositModalNote').value.trim();
+
+    b.balance = fmt(b.balance + amount);
+    logHistory(b.id, b.name, 'ADJUST', `Deposited ${amount}₾ from ${targetMonth} ${currentYear}`);
+
+    if (!state.years[currentYear]) generateYear(currentYear);
+    let itemsArr = state.years[currentYear][targetMonth].items;
+
+    if (!state.tags.includes("Savings")) state.tags.push("Savings");
+    if (!state.tags.includes("Piggy Bank")) state.tags.push("Piggy Bank");
+    if (!state.tags.includes("Piggy Deposit")) state.tags.push("Piggy Deposit");
+
+    let expName = `Deposit to ${b.name}`;
+    let existingExp = itemsArr.find(i => !i.isIncome && i.name === expName && (i.tags.includes("Piggy Bank") || i.tags.includes("Piggy Deposit")));
+    let subNote = note || `Deposit (${new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })})`;
+
+    if (existingExp) {
+        if (!existingExp.subItems) existingExp.subItems = [];
+        existingExp.subItems.push({ name: subNote, cost: amount });
+        existingExp.cost = fmt(existingExp.cost + amount);
+        logHistory(existingExp.id, existingExp.name, 'EDIT', `Added deposit sub-item: ${subNote} (${amount}₾)`);
+    } else {
+        let newExp = {
+            id: Date.now().toString() + "D",
+            name: expName,
+            cost: amount,
+            qty: 1,
+            tags: ["Savings", "Piggy Bank", "Piggy Deposit"],
+            color: b.color || selectedColor,
+            done: true,
+            isEditing: false,
+            isIncome: false,
+            currency: 'GEL',
+            subItems: [{ name: subNote, cost: amount }]
+        };
+        itemsArr.push(newExp);
+        logHistory(newExp.id, newExp.name, 'ADD', `Created ${expName} with ${amount}₾`);
+    }
+
+    state.tags.sort((a, b) => a.localeCompare(b));
+    updateTagSelects();
+
+    closeDepositModal();
+    renderExtras();
+    renderBoard();
+    if (activeMonth === targetMonth) renderPageItems();
+    autoSave();
+}
+
+
+function piggyDragStart(ev, id) { draggedPiggyId = id; }
+function piggyDrop(ev, targetId) { ev.preventDefault(); if (draggedPiggyId === targetId || !draggedPiggyId) return; let arr = state.piggyBanks; let dIdx = arr.findIndex(p => p.id === draggedPiggyId); let tIdx = arr.findIndex(p => p.id === targetId); arr.splice(tIdx, 0, arr.splice(dIdx, 1)[0]); draggedPiggyId = null; renderExtras(); autoSave(); }
+
+function addPiggy() {
+    let n = document.getElementById('newPiggyName').value.trim();
+    if (n) {
+        let newId = Date.now().toString();
+        let pPlan = parseFloat(document.getElementById('newPiggyPlan')?.value) || null;
+        let pMonths = parseInt(document.getElementById('newPiggyMonths')?.value) || null;
+        let pGoal = pPlan && pMonths ? pPlan * pMonths : null;
+        state.piggyBanks.push({
+            id: newId,
+            name: n,
+            balance: 0,
+            monthlyPlan: pPlan,
+            targetMonths: pMonths,
+            targetGoal: pGoal,
+            color: selectedColor,
+            isEditing: false
+        });
+        logHistory(newId, n, 'ADD', `Created Piggy Bank`);
+        document.getElementById('newPiggyName').value = '';
+        if (document.getElementById('newPiggyPlan')) document.getElementById('newPiggyPlan').value = '';
+        if (document.getElementById('newPiggyMonths')) document.getElementById('newPiggyMonths').value = '';
+        renderExtras(); autoSave();
+    }
+}
+function togglePiggyEdit(id) { state.piggyBanks.find(p => p.id === id).isEditing = true; renderExtras(); }
+function calcPiggyGoalEdit(id) {
+    let pEl = document.getElementById(`piggyPlan-${id}`);
+    let mEl = document.getElementById(`piggyMonths-${id}`);
+    let gEl = document.getElementById(`piggyGoal-${id}`);
+    if (pEl && mEl && gEl) {
+        let p = parseFloat(pEl.value) || 0;
+        let m = parseInt(mEl.value) || 0;
+        if (p > 0 && m > 0) {
+            gEl.value = p * m;
+        }
+    }
+}
+
+function savePiggy(id) {
+    let b = state.piggyBanks.find(p => p.id === id);
+    if (!b) return;
+    b.name = document.getElementById(`piggyName-${id}`).value;
+    let pv = document.getElementById(`piggyPlan-${id}`).value;
+    let mv = document.getElementById(`piggyMonths-${id}`).value;
+    let gv = document.getElementById(`piggyGoal-${id}`).value;
+    b.monthlyPlan = pv !== "" ? parseFloat(pv) : null;
+    b.targetMonths = mv !== "" ? parseInt(mv) : null;
+    b.targetGoal = gv !== "" ? parseFloat(gv) : (b.monthlyPlan && b.targetMonths ? b.monthlyPlan * b.targetMonths : null);
+    b.color = document.getElementById(`piggyColor-${id}`).value;
+    b.isEditing = false;
+    logHistory(id, b.name, 'EDIT', `Updated Vault Settings (Goal: ${b.monthlyPlan || 0}₾/mo for ${b.targetMonths || '?'} mos)`);
+    renderExtras(); autoSave();
+}
+function updatePiggy(id, mult) {
+    let amt = parseFloat(document.getElementById(`piggyVal-${id}`).value) || 0;
+    let b = state.piggyBanks.find(p => p.id === id);
+    if (b && amt > 0) {
+        b.balance = fmt(b.balance + (amt * mult));
+        logHistory(id, b.name, 'ADJUST', `${mult > 0 ? 'Added' : 'Removed'} ${amt}₾`);
+        renderExtras(); autoSave();
+    }
+}
+
+function openLoanModal() {
+    let fDate = getFinancialDate();
+    let defMonth = activeMonth && activeMonth !== 'LongTerm' ? activeMonth : months[fDate.monthIdx];
+    let sel = document.getElementById('loanMonthSelect');
+    if (sel) {
+        sel.innerHTML = months.map(m => `<option value="${m}" ${m === defMonth ? 'selected' : ''}>${m} ${currentYear}</option>`).join('');
+    }
+    document.getElementById('loanNameInput').value = '';
+    document.getElementById('loanAmountInput').value = '';
+    document.getElementById('loanMonthlyPaybackInput').value = '';
+    document.getElementById('loanPayoffTargetInput').value = '';
+    document.getElementById('loanNotesInput').value = '';
+    document.getElementById('loanPreviewBox').style.display = 'none';
+
+    document.getElementById('loanModal').style.display = 'flex';
+    setTimeout(() => document.getElementById('loanNameInput').focus(), 100);
+}
+
+function updateLoanPreview() {
+    let amt = parseFloat(document.getElementById('loanAmountInput').value) || 0;
+    let pay = parseFloat(document.getElementById('loanMonthlyPaybackInput').value) || 0;
+    let box = document.getElementById('loanPreviewBox');
+    if (!box) return;
+    if (amt > 0 && pay > 0) {
+        let estMonths = Math.ceil(amt / pay);
+        box.style.display = 'block';
+        box.innerHTML = `<strong>Loan Payoff Calculation:</strong> At ${pay}₾/month, this ${amt}₾ loan will take approximately <strong>${estMonths} month${estMonths !== 1 ? 's' : ''}</strong> to fully pay out.`;
+    } else {
+        box.style.display = 'none';
+    }
+}
+
+function confirmCreateLoan() {
+    let name = document.getElementById('loanNameInput').value.trim();
+    let amt = parseFloat(document.getElementById('loanAmountInput').value);
+    let month = document.getElementById('loanMonthSelect').value;
+    let payback = parseFloat(document.getElementById('loanMonthlyPaybackInput').value) || null;
+    let payoff = document.getElementById('loanPayoffTargetInput').value.trim();
+    let notes = document.getElementById('loanNotesInput').value.trim();
+
+    if (!name) { alert("Please enter the loan name or lender source."); return; }
+    if (isNaN(amt) || amt <= 0) { alert("Please enter a valid loan amount."); return; }
+
+    let targetYear = currentYear;
+    if (!state.years[targetYear]) generateYear(targetYear);
+
+    if (!state.tags.includes("Loans")) state.tags.push("Loans");
+    if (!state.tags.includes("Loan Received")) state.tags.push("Loan Received");
+
+    let incomeItem = {
+        id: Date.now().toString() + "L",
+        name: `Loan: ${name}`,
+        cost: amt,
+        qty: 1,
+        tags: ["Loans", "Loan Received"],
+        color: "#2196f3",
+        done: true,
+        isEditing: false,
+        isIncome: true,
+        currency: 'GEL',
+        subItems: []
+    };
+    state.years[targetYear][month].items.push(incomeItem);
+
+    if (!state.loans) state.loans = [];
+    let loanRecord = {
+        id: Date.now().toString(),
+        name: name,
+        amount: amt,
+        receivedMonth: month,
+        receivedYear: targetYear,
+        monthlyPayback: payback,
+        payoffTarget: payoff,
+        isPaidOut: false,
+        notes: notes,
+        createdAt: Date.now()
+    };
+    state.loans.unshift(loanRecord);
+
+    logHistory(loanRecord.id, loanRecord.name, 'LOAN', `Created loan of ${amt}₾ received in ${month} ${targetYear}`);
+
+    document.getElementById('loanModal').style.display = 'none';
+    renderBoard();
+    renderExtras();
+    renderTopStats();
+    if (activeMonth === month) renderPageItems();
+    autoSave();
+    alert(`Loan "${name}" of ${amt}₾ recorded and added as income to ${month} ${targetYear}!`);
+}
+
+function openLoansLedgerModal() {
+    document.getElementById('loansLedgerModal').style.display = 'flex';
+    switchLoansLedgerTab(activeLoansLedgerTab);
+}
+
+function switchLoansLedgerTab(tab) {
+    activeLoansLedgerTab = tab;
+    let btnLoans = document.getElementById('tabLoansBtn');
+    let btnLedger = document.getElementById('tabLedgerBtn');
+    let contentLoans = document.getElementById('loansTabContent');
+    let contentLedger = document.getElementById('ledgerTabContent');
+
+    if (tab === 'loans') {
+        if (btnLoans) btnLoans.classList.add('active');
+        if (btnLedger) btnLedger.classList.remove('active');
+        if (contentLoans) contentLoans.style.display = 'flex';
+        if (contentLedger) contentLedger.style.display = 'none';
+        renderLoansList();
+    } else {
+        if (btnLoans) btnLoans.classList.remove('active');
+        if (btnLedger) btnLedger.classList.add('active');
+        if (contentLoans) contentLoans.style.display = 'none';
+        if (contentLedger) contentLedger.style.display = 'flex';
+        renderVaultLedger();
+    }
+}
+
+function renderLoansList() {
+    let container = document.getElementById('loansTabContent');
+    if (!container) return;
+    if (!state.loans) state.loans = [];
+
+    let activeLoans = state.loans.filter(l => !l.isPaidOut);
+    let paidLoans = state.loans.filter(l => l.isPaidOut);
+
+    let activeTotal = activeLoans.reduce((s, l) => s + (l.amount || 0), 0);
+    let paidTotal = paidLoans.reduce((s, l) => s + (l.amount || 0), 0);
+
+    let html = `
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:12px;">
+        <div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px;">
+            <div style="font-size:0.8em; color:#aaa; font-weight:bold; text-transform:uppercase;">Active Outstanding Loans</div>
+            <div style="font-size:1.4em; font-weight:bold; color:#ff9800;">${fmt(activeTotal)}₾</div>
+            <div style="font-size:0.8em; color:#aaa;">${activeLoans.length} active loan${activeLoans.length !== 1 ? 's' : ''}</div>
+        </div>
+        <div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px;">
+            <div style="font-size:0.8em; color:#aaa; font-weight:bold; text-transform:uppercase;">Fully Paid Out Loans</div>
+            <div style="font-size:1.4em; font-weight:bold; color:#4caf50;">${fmt(paidTotal)}₾</div>
+            <div style="font-size:0.8em; color:#aaa;">${paidLoans.length} paid off</div>
+        </div>
+    </div>
+
+    <div>
+        <h4 style="margin:10px 0 8px 0; color:var(--text); display:flex; align-items:center; gap:6px;">
+            <span>⏳ Active Loans</span>
+            <span style="font-size:0.8em; color:#aaa; font-weight:normal;">(${activeLoans.length})</span>
+        </h4>
+        ${activeLoans.length === 0 ? `<div style="color:#aaa; font-size:0.9em; padding:12px; background:var(--card); border-radius:6px; border:1px dashed var(--border);">No active loans right now.</div>` : `
+        <div style="display:flex; flex-direction:column; gap:8px;">
+            ${activeLoans.map(l => `
+            <div style="background:var(--card); border:1px solid var(--border); border-left:6px solid #2196f3; border-radius:6px; padding:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+                <div>
+                    <strong style="font-size:1.1em; color:var(--text);">${l.name}</strong>
+                    <div style="font-size:0.85em; color:#aaa; margin-top:2px;">
+                        Received: <strong>${l.receivedMonth} ${l.receivedYear || ''}</strong>
+                        ${l.monthlyPayback ? ` | Payback: <strong>${l.monthlyPayback}₾/mo</strong>` : ''}
+                        ${l.payoffTarget ? ` | Payoff Target: <strong>${l.payoffTarget}</strong>` : ''}
+                    </div>
+                    ${l.notes ? `<div style="font-size:0.8em; color:#888; margin-top:2px; font-style:italic;">Notes: ${l.notes}</div>` : ''}
+                </div>
+                <div style="display:flex; align-items:center; gap:10px; margin-left:auto;">
+                    <div style="font-size:1.3em; font-weight:bold; color:var(--text);">${fmt(l.amount)}₾</div>
+                    <button class="btn-secondary" style="background:#4caf50; color:white; font-weight:bold; padding:6px 12px;" onclick="markLoanPaid('${l.id}', true)">✓ Paid Out</button>
+                    <button class="btn-danger" style="padding:6px 10px;" onclick="deleteLoan('${l.id}')">X</button>
+                </div>
+            </div>`).join('')}
+        </div>`}
+    </div>
+
+    <div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin:15px 0 8px 0;">
+            <h4 style="margin:0; color:#4caf50; display:flex; align-items:center; gap:6px;">
+                <span>✅ Paid Out Loans (Historical Archive)</span>
+                <span style="font-size:0.8em; color:#aaa; font-weight:normal;">(${paidLoans.length})</span>
+            </h4>
+            <button class="btn-secondary" style="font-size:0.82em; padding:4px 10px;" onclick="addManualPaidLoanPrompt()">+ Add Past Paid Loan</button>
+        </div>
+        ${paidLoans.length === 0 ? `<div style="color:#aaa; font-size:0.9em; padding:12px; background:var(--card); border-radius:6px; border:1px dashed var(--border);">No paid-out loans archived yet.</div>` : `
+        <div style="display:flex; flex-direction:column; gap:8px;">
+            ${paidLoans.map(l => `
+            <div style="background:var(--card); border:1px solid var(--border); border-left:6px solid #4caf50; border-radius:6px; padding:12px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; opacity:0.85;">
+                <div>
+                    <strong style="font-size:1.05em; color:var(--text);">${l.name}</strong>
+                    <div style="font-size:0.85em; color:#aaa; margin-top:2px;">
+                        Received: ${l.receivedMonth || 'Past'} ${l.receivedYear || ''}
+                        ${l.paidDate ? ` | Paid on: <strong>${new Date(l.paidDate).toLocaleDateString()}</strong>` : ' | Status: Paid Off'}
+                    </div>
+                    ${l.notes ? `<div style="font-size:0.8em; color:#888; margin-top:2px; font-style:italic;">Notes: ${l.notes}</div>` : ''}
+                </div>
+                <div style="display:flex; align-items:center; gap:10px; margin-left:auto;">
+                    <div style="font-size:1.2em; font-weight:bold; color:#4caf50;">${fmt(l.amount)}₾</div>
+                    <button class="btn-secondary" style="padding:4px 8px; font-size:0.8em;" onclick="markLoanPaid('${l.id}', false)">Reactivate</button>
+                    <button class="btn-danger" style="padding:4px 8px;" onclick="deleteLoan('${l.id}')">X</button>
+                </div>
+            </div>`).join('')}
+        </div>`}
+    </div>`;
+
+    container.innerHTML = html;
+}
+
+function markLoanPaid(id, isPaid) {
+    let loan = (state.loans || []).find(l => l.id === id);
+    if (!loan) return;
+    loan.isPaidOut = isPaid;
+    loan.paidDate = isPaid ? Date.now() : null;
+    logHistory(loan.id, loan.name, 'LOAN', isPaid ? `Marked loan as Paid Out (${loan.amount}₾)` : `Reactivated loan (${loan.amount}₾)`);
+    renderLoansList();
+    autoSave();
+}
+
+function deleteLoan(id) {
+    let loan = (state.loans || []).find(l => l.id === id);
+    if (!loan) return;
+    if (confirm(`Delete loan "${loan.name}"?`)) {
+        logHistory(loan.id, loan.name, 'DELETE', `Deleted loan of ${loan.amount}₾`);
+        state.loans = state.loans.filter(l => l.id !== id);
+        renderLoansList();
+        autoSave();
+    }
+}
+
+function addManualPaidLoanPrompt() {
+    let name = prompt("Enter Name/Source of past paid loan (e.g. Bank Loan 2024):");
+    if (!name) return;
+    let amtStr = prompt("Enter total loan amount (₾):");
+    let amt = parseFloat(amtStr);
+    if (isNaN(amt) || amt <= 0) return;
+    let notes = prompt("Enter any notes/date (optional):") || "";
+
+    if (!state.loans) state.loans = [];
+    state.loans.unshift({
+        id: Date.now().toString(),
+        name: name,
+        amount: amt,
+        receivedMonth: 'Past',
+        receivedYear: currentYear - 1,
+        isPaidOut: true,
+        paidDate: Date.now(),
+        notes: notes,
+        createdAt: Date.now()
+    });
+    logHistory(Date.now().toString(), name, 'LOAN', `Added archived paid loan: ${amt}₾`);
+    renderLoansList();
+    autoSave();
+}
+
+function renderVaultLedger() {
+    let container = document.getElementById('ledgerTabContent');
+    if (!container) return;
+    if (!state.vaultLedger) state.vaultLedger = [];
+
+    let totalAcc = state.vaultLedger.filter(r => r.type === 'accumulated').reduce((s, r) => s + (r.amount || 0), 0);
+    let totalSp = state.vaultLedger.filter(r => r.type === 'spent').reduce((s, r) => s + (r.amount || 0), 0);
+    let netBal = totalAcc - totalSp;
+
+    let todayStr = new Date().toISOString().split('T')[0];
+
+    let html = `
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:12px;">
+        <div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px;">
+            <div style="font-size:0.8em; color:#aaa; font-weight:bold; text-transform:uppercase;">Total Money Accumulated</div>
+            <div style="font-size:1.4em; font-weight:bold; color:#4caf50;">+${fmt(totalAcc)}₾</div>
+        </div>
+        <div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px;">
+            <div style="font-size:0.8em; color:#aaa; font-weight:bold; text-transform:uppercase;">Total Money Spent</div>
+            <div style="font-size:1.4em; font-weight:bold; color:#f44336;">-${fmt(totalSp)}₾</div>
+        </div>
+        <div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:12px;">
+            <div style="font-size:0.8em; color:#aaa; font-weight:bold; text-transform:uppercase;">Net Vault Ledger Balance</div>
+            <div style="font-size:1.4em; font-weight:bold; color:${netBal >= 0 ? 'var(--accent)' : '#f44336'};">${fmt(netBal)}₾</div>
+        </div>
+    </div>
+
+    <!-- Manual Entry Form -->
+    <div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px;">
+        <strong style="display:block; margin-bottom:10px; font-size:1em;">✍️ Manually Record Vault Cashflow:</strong>
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            <input type="date" id="ledgerDateInput" value="${todayStr}" style="padding:8px; font-size:0.9em; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+            <select id="ledgerTypeInput" style="padding:8px; font-size:0.9em; font-weight:bold; background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+                <option value="accumulated">💰 Money Accumulated (Saved)</option>
+                <option value="spent">🛒 Money Spent (Withdrawal)</option>
+            </select>
+            <input type="number" id="ledgerAmountInput" placeholder="Amount (₾)" class="num-input" style="width:110px; padding:8px; font-size:0.9em;">
+            <input type="text" id="ledgerDescInput" placeholder="Description / Vault / Reason" style="flex:1; min-width:160px; padding:8px; font-size:0.9em;">
+            <button onclick="addVaultLedgerRecord()" style="padding:8px 16px; background:var(--accent); color:white; font-weight:bold;">+ Add Record</button>
+        </div>
+    </div>
+
+    <!-- Records Table -->
+    <div>
+        <h4 style="margin:10px 0 8px 0; color:var(--text);">📋 Manual Ledger Records (${state.vaultLedger.length})</h4>
+        ${state.vaultLedger.length === 0 ? `<div style="color:#aaa; font-size:0.9em; padding:12px; background:var(--card); border-radius:6px; border:1px dashed var(--border);">No manual entries recorded yet. Use the form above to add one.</div>` : `
+        <div style="display:flex; flex-direction:column; gap:6px;">
+            ${state.vaultLedger.map(r => `
+            <div style="background:var(--card); border:1px solid var(--border); border-radius:6px; padding:10px 14px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                <div style="display:flex; align-items:center; gap:10px;">
+                    <span style="font-size:1.2em;">${r.type === 'accumulated' ? '💰' : '🛒'}</span>
+                    <div>
+                        <strong style="color:${r.type === 'accumulated' ? '#4caf50' : '#f44336'};">${r.type === 'accumulated' ? 'Accumulated' : 'Spent'}:</strong>
+                        <span>${r.desc || 'No description'}</span>
+                        <div style="font-size:0.8em; color:#aaa;">${r.date || 'Unknown Date'}</div>
+                    </div>
+                </div>
+                <div style="display:flex; align-items:center; gap:12px; margin-left:auto;">
+                    <strong style="font-size:1.2em; color:${r.type === 'accumulated' ? '#4caf50' : '#f44336'};">${r.type === 'accumulated' ? '+' : '-'}${fmt(r.amount)}₾</strong>
+                    <button class="btn-danger" style="padding:4px 8px; font-size:0.85em;" onclick="deleteVaultLedgerRecord('${r.id}')">X</button>
+                </div>
+            </div>`).join('')}
+        </div>`}
+    </div>`;
+
+    container.innerHTML = html;
+}
+
+function addVaultLedgerRecord() {
+    let date = document.getElementById('ledgerDateInput').value;
+    let type = document.getElementById('ledgerTypeInput').value;
+    let amt = parseFloat(document.getElementById('ledgerAmountInput').value);
+    let desc = document.getElementById('ledgerDescInput').value.trim();
+
+    if (isNaN(amt) || amt <= 0) { alert("Please enter a valid amount."); return; }
+
+    if (!state.vaultLedger) state.vaultLedger = [];
+    let rec = {
+        id: Date.now().toString(),
+        date: date || new Date().toISOString().split('T')[0],
+        type: type,
+        amount: amt,
+        desc: desc,
+        createdAt: Date.now()
+    };
+    state.vaultLedger.unshift(rec);
+    logHistory(rec.id, desc || type, 'LEDGER', `Recorded ${type}: ${amt}₾`);
+
+    document.getElementById('ledgerAmountInput').value = '';
+    document.getElementById('ledgerDescInput').value = '';
+    renderVaultLedger();
+    autoSave();
+}
+
+function deleteVaultLedgerRecord(id) {
+    if (!state.vaultLedger) return;
+    state.vaultLedger = state.vaultLedger.filter(r => r.id !== id);
+    renderVaultLedger();
+    autoSave();
+}
+
+function deletePiggy(id) {
+    if (confirm("Delete this Piggy Bank?")) {
+        let b = state.piggyBanks.find(p => p.id === id);
+        logHistory(id, b.name, 'DELETE', `Deleted Piggy Bank`);
+        state.piggyBanks = state.piggyBanks.filter(p => p.id !== id);
+        renderExtras(); autoSave();
+    }
+}
+
+function renderNewEntryTags() {
+    let searchVal = (document.getElementById('newEntryTagSearch') ? document.getElementById('newEntryTagSearch').value : '').toLowerCase();
+    let filteredTags = state.tags.filter(t => !searchVal || t.toLowerCase().includes(searchVal));
+    document.getElementById('newEntryTagsContainer').innerHTML = filteredTags.map(t => {
+        let isSel = newEntryTags.includes(t);
+        return `<span class="tag-badge" style="opacity: ${isSel ? 1 : 0.4}; padding: 6px 12px; font-size: 0.9em; margin: 2px;" onclick="toggleNewEntryTag('${t}')">${t}</span>`;
+    }).join('');
+    if (filteredTags.length === 0 && searchVal) {
+        document.getElementById('newEntryTagsContainer').innerHTML = '<span style="color:#aaa; font-size:0.9em;">No tags match "' + searchVal + '"</span>';
+    }
+}
+function toggleNewEntryTag(t) { if (newEntryTags.includes(t)) newEntryTags = newEntryTags.filter(x => x !== t); else newEntryTags.push(t); renderNewEntryTags(); }
+
+function getActiveItemsArray() { return activeMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][activeMonth].items; }
+let footerAddEntryHidden = false;
+
+function toggleFooterAddEntry(show) {
+    footerAddEntryHidden = !show;
+    let footer = document.getElementById('pageFooterElem');
+    let btn = document.getElementById('showFooterBtn');
+    if (footer) footer.style.display = show ? 'block' : 'none';
+    if (btn) btn.style.display = show ? 'none' : 'flex';
+}
+
+function openMonthPage(month) {
+    activeMonth = month;
+    document.getElementById('dashboardView').style.display = 'none';
+    document.getElementById('monthView').style.display = 'flex';
+    if (month === 'LongTerm') {
+        document.getElementById('pageMonthTitle').innerText = "Long Term Plans";
+        document.getElementById('salaryOverrideContainer').style.display = 'none';
+    } else {
+        document.getElementById('pageMonthTitle').innerText = `${month} ${currentYear} Planning`;
+        document.getElementById('salaryOverrideContainer').style.display = 'block';
+        document.getElementById('pageSalary').value = state.years[currentYear][month].salary || '';
+    }
+    let footer = document.getElementById('pageFooterElem');
+    let btn = document.getElementById('showFooterBtn');
+    if (footerAddEntryHidden) {
+        if (footer) footer.style.display = 'none';
+        if (btn) btn.style.display = 'flex';
+    } else {
+        if (footer) footer.style.display = 'block';
+        if (btn) btn.style.display = 'none';
+    }
+    renderPageItems();
+}
+
+function closeMonthPage() {
+    activeMonth = null;
+    document.getElementById('monthView').style.display = 'none';
+    document.getElementById('dashboardView').style.display = 'flex';
+    let btn = document.getElementById('showFooterBtn');
+    if (btn) btn.style.display = 'none';
+    renderBoard();
+    renderExtras();
+    renderTopStats();
+}
+function setMonthSalary(val) { if (activeMonth !== 'LongTerm') { state.years[currentYear][activeMonth].salary = val === "" ? null : parseFloat(val); renderPageItems(); autoSave(); } }
+
+function checkAutoTag(val) { if (!val) return; let firstWord = val.trim().split(' ')[0].toLowerCase(); let match = state.tags.find(t => t.toLowerCase() === firstWord); if (match && !newEntryTags.includes(match)) { newEntryTags.push(match); renderNewEntryTags(); } }
+
+function addItem() {
+    let nameInput = document.getElementById('itemName'); let costInput = document.getElementById('itemCost'); let qtyInput = document.getElementById('itemQty'); let typeInput = document.getElementById('itemType').value; let currInput = document.getElementById('itemCurrency').value;
+    if (!nameInput.value) return;
+    let item = { id: Date.now().toString(), name: nameInput.value, cost: parseCostExpression(costInput.value), qty: parseFloat(qtyInput.value) || 1, tags: [...newEntryTags], color: selectedColor, done: false, isEditing: false, isIncome: typeInput === 'income', currency: currInput, subItems: [] };
+    getActiveItemsArray().push(item);
+
+    logHistory(item.id, item.name, 'ADD', `Created at ${item.cost} ${item.currency}`);
+
+    nameInput.value = ''; costInput.value = ''; qtyInput.value = '1'; document.getElementById('itemName').focus(); newEntryTags = []; renderNewEntryTags(); renderPageItems(); autoSave();
+}
+
+function syncSubItems(id) {
+    let item = getActiveItemsArray().find(i => i.id === id);
+    if (!item || !item.subItems || item.subItems.length === 0) return;
+    let total = 0;
+    item.subItems.forEach((sub, sIdx) => {
+        let nameEl = document.getElementById(`editSubName-${id}-${sIdx}`);
+        let costEl = document.getElementById(`editSubCost-${id}-${sIdx}`);
+        if (nameEl && costEl) {
+            sub.name = nameEl.value.trim() || sub.name;
+            let parsed = parseCostExpression(costEl.value);
+            sub.cost = parsed;
+        }
+        total += sub.cost;
+    });
+    item.cost = fmt(total);
+    let mainCostEl = document.getElementById(`editCost-${id}`);
+    if (mainCostEl) mainCostEl.value = total;
+}
+
+function addSubItem(itemId) {
+    syncSubItems(itemId);
+    let item = getActiveItemsArray().find(i => i.id === itemId);
+    if (!item) return;
+    if (!item.subItems) item.subItems = [];
+
+    let n = document.getElementById(`subName-${itemId}`).value.trim();
+    let cStr = document.getElementById(`subCost-${itemId}`).value;
+    let c = parseCostExpression(cStr);
+
+    if (n) {
+        item.subItems.push({ name: n, cost: c });
+        item.cost = fmt(item.subItems.reduce((acc, s) => acc + s.cost, 0));
+
+        logHistory(itemId, item.name, 'EDIT', `Added split sub-item: ${n} (${c})`);
+        renderPageItems();
+        autoSave();
+    }
+}
+
+function deleteSubItem(itemId, subIdx) {
+    syncSubItems(itemId);
+    let item = getActiveItemsArray().find(i => i.id === itemId);
+    if (!item || !item.subItems) return;
+
+    let removed = item.subItems.splice(subIdx, 1)[0];
+    item.cost = item.subItems.length > 0 ? item.subItems.reduce((acc, s) => acc + s.cost, 0) : 0;
+
+    logHistory(itemId, item.name, 'EDIT', `Removed split sub-item: ${removed.name}`);
+    renderPageItems();
+    autoSave();
+}
+
+function adjustEditCost(id, mult) {
+    let costInput = document.getElementById(`editCost-${id}`);
+    let adjInput = document.getElementById(`adjustCost-${id}`);
+    let item = getActiveItemsArray().find(i => i.id === id);
+
+    if (item && item.subItems && item.subItems.length > 0) {
+        alert("This item has sub-items attached. Please add or adjust sub-items instead of modifying the main sum.");
+        adjInput.value = '';
+        return;
+    }
+
+    let cost = parseCostExpression(costInput.value); let adj = parseCostExpression(adjInput.value);
+    if (adj > 0) {
+        let newCost = fmt(cost + (adj * mult));
+        costInput.value = newCost;
+
+        let itemName = document.getElementById(`editName-${id}`).value;
+        let verb = mult > 0 ? "Added" : "Reduced";
+        logHistory(id, itemName, 'ADJUST', `${verb} ${adj}. New cost: ${newCost}`);
+
+        adjInput.value = '';
+    }
+}
+
+
+function toggleHideEmptyTags() {
+    hideEmptyMonthTags = !hideEmptyMonthTags;
+    let btn = document.getElementById('toggleEmptyTagsBtn');
+    if (btn) btn.innerText = hideEmptyMonthTags ? '👁️ Show All Tags' : '👁️ Hide Empty Tags';
+    renderPageItems();
+}
+
+function addQuickItemToTag(tagName) {
+    let nameEl = document.getElementById(`quickItemName-${tagName}`);
+    let costEl = document.getElementById(`quickItemCost-${tagName}`);
+    let currEl = document.getElementById(`quickItemCurr-${tagName}`);
+    let typeEl = document.getElementById(`quickItemType-${tagName}`);
+
+    if (!nameEl || !nameEl.value.trim()) {
+        if (nameEl) nameEl.focus();
+        return;
+    }
+
+    let name = nameEl.value.trim();
+    let cost = parseCostExpression(costEl ? costEl.value : '0');
+    let curr = currEl ? currEl.value : 'GEL';
+    let isInc = typeEl ? (typeEl.value === 'income') : false;
+
+    let item = {
+        id: Date.now().toString() + Math.random().toString(36).substr(2, 4),
+        name: name,
+        cost: cost,
+        qty: 1,
+        tags: tagName === 'Untagged' ? [] : [tagName],
+        color: selectedColor,
+        done: false,
+        isEditing: false,
+        isIncome: isInc,
+        currency: curr,
+        subItems: []
+    };
+
+    getActiveItemsArray().push(item);
+    logHistory(item.id, item.name, 'ADD', `Added under tag [${tagName}]: ${item.cost} ${item.currency}`);
+
+    nameEl.value = '';
+    if (costEl) costEl.value = '';
+    renderPageItems();
+    autoSave();
+}
+
+function renderPageItems() {
+    if (!activeMonth) return;
+    let arr = getActiveItemsArray();
+    let items = [...arr];
+
+    let layoutClass = state.settings.pageLayout || 'view-grid';
+    let container = document.getElementById('pageItemsContainer');
+    container.className = 'page-content ' + layoutClass;
+
+    let sortType = document.getElementById('pageSort') ? document.getElementById('pageSort').value : 'topSpent';
+
+    let incomes = items.filter(i => i.isIncome);
+    let expenses = items.filter(i => !i.isIncome);
+    let plannedIncome = fmt(incomes.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let actualIncome = fmt(incomes.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let plannedSpent = fmt(expenses.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let actualSpent = fmt(expenses.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+
+    if (activeMonth === 'LongTerm') {
+        document.getElementById('pageSummaryBar').innerHTML = `<span>Total Planned Costs: <strong>${plannedSpent}₾</strong> ${plannedIncome > 0 ? `(+${plannedIncome}₾ Inc)` : ''}</span><span>Finished (Paid): <strong class="pos">${actualSpent}₾</strong></span>`;
+    } else {
+        let sal = state.years[currentYear][activeMonth].salary !== null ? state.years[currentYear][activeMonth].salary : state.years[currentYear].yearlySalary;
+        let plannedRem = fmt(sal + plannedIncome - plannedSpent);
+        let actualRem = fmt(sal + actualIncome - actualSpent);
+        let str = plannedIncome > 0 ? `Budget: ${sal} + ${plannedIncome} - ${plannedSpent} = ` : `Planned: ${sal} - ${plannedSpent} = `;
+        document.getElementById('pageSummaryBar').innerHTML = `<span>${str} <strong class="${plannedRem >= 0 ? 'pos' : 'neg'}">${plannedRem}₾</strong></span><span>Real Remaining: <strong class="${actualRem >= 0 ? 'pos' : 'neg'}">${actualRem}₾</strong></span>`;
+    }
+
+    const renderCard = (item) => {
+        if (item.isEditing) {
+            let quickColorsHtml = presetColors.map(c => `
+        <div class="color-swatch ${item.color === c ? 'selected' : ''}" 
+             style="background:${c}; width: 22px; height: 22px; border:1px solid #555; cursor:pointer;" 
+             onclick="document.getElementById('editColor-${item.id}').value='${c}'; this.parentElement.querySelectorAll('.color-swatch').forEach(e=>e.classList.remove('selected')); this.classList.add('selected');">
+        </div>
+    `).join('');
+
+            let itemHistHtml = (state.history || []).filter(h => h.itemId === item.id).map(h => `
+        <div class="hist-entry" style="padding:4px 0;">
+            <span>[${h.action}] ${h.msg}</span>
+            <span class="hist-time" style="font-size:0.8em;">${new Date(h.time).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+        </div>
+    `).join('');
+            if (!itemHistHtml) itemHistHtml = `<div style="color:#aaa; font-size:0.85em;">No history yet.</div>`;
+
+            let hasSubItems = item.subItems && item.subItems.length > 0;
+
+            return `
+    <div class="page-item-card" style="border-left-color: ${item.color}; display:flex; flex-direction:column; gap:12px; cursor:default;" 
+         onclick="event.stopPropagation();"
+         onkeydown="if(event.key==='Enter' && event.target.tagName !== 'BUTTON' && !event.target.id.includes('subName') && !event.target.id.includes('subCost')) { saveEditItem('${item.id}'); event.preventDefault(); }">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 5px;">
+            <select id="editType-${item.id}" style="font-weight:bold; width: 120px;">
+                <option value="expense" ${!item.isIncome ? 'selected' : ''}>➖ Expense</option>
+                <option value="income" ${item.isIncome ? 'selected' : ''}>➕ Income</option>
+            </select>
+            <div style="display:flex; gap: 8px; margin-left: auto;">
+                <button onclick="saveEditItem('${item.id}')" style="padding: 10px 18px; font-size: 1.1em; border-radius: 6px;">💾 Save</button>
+                <button class="btn-secondary" onclick="toggleEditItem('${item.id}')" style="padding: 10px 18px; font-size: 1.1em; border-radius: 6px;">X</button>
+            </div>
+        </div>
+        <input type="text" id="editName-${item.id}" value="${item.name}" style="width:100%; font-size: 1.1em; padding: 10px;" placeholder="Name">
+        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <div style="display:flex; align-items:center; background:var(--bg); border:1px solid var(--border); border-radius:4px; overflow:hidden; flex:1; min-width: 120px;">
+                <input type="text" class="num-input" id="editCost-${item.id}" value="${item.cost}" style="width:100%; border:none; min-width:50px; padding: 10px; ${hasSubItems ? 'opacity:0.5;' : ''}" ${hasSubItems ? 'readonly title="Cost is determined by sub-items"' : ''} placeholder="Cost">
+                <select id="editCurrency-${item.id}" style="width:55px; border:none; background:transparent; font-weight:bold;">
+                    <option value="GEL" ${item.currency === 'GEL' ? 'selected' : ''}>₾</option>
+                    <option value="USD" ${item.currency === 'USD' ? 'selected' : ''}>$</option>
+                </select>
+            </div>
+            <span style="font-weight:bold; color:#aaa; font-size: 1.2em;">x</span>
+            <input type="text" class="num-input" id="editQty-${item.id}" value="${item.qty}" style="width:60px; padding: 10px;" placeholder="Qty">
+        </div>
+        
+        ${!hasSubItems ? `
+        <div class="adj-container" style="width: 100%;">
+            <button class="adj-btn btn-danger" onclick="adjustEditCost('${item.id}', -1)" style="padding: 10px 15px;">-</button>
+            <input type="text" class="num-input adj-input" id="adjustCost-${item.id}" placeholder="Quick Adjust Amount (±)" style="padding: 10px;" onkeydown="if(event.key==='Enter') { adjustEditCost('${item.id}', 1); event.stopPropagation(); event.preventDefault(); }">
+            <button class="adj-btn btn-secondary" style="background:var(--accent); padding: 10px 15px;" onclick="adjustEditCost('${item.id}', 1)">+</button>
+        </div>` : ''}
+        
+        <div style="margin-top:10px; border-top:1px dashed var(--border); padding-top:10px;">
+            <div style="font-size:0.9em; font-weight:bold; color:var(--accent); margin-bottom:8px;">Sub-Tasks / Split Costs:</div>
+            <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
+                ${(item.subItems || []).map((sub, sIdx) => `
+                    <div style="display:flex; justify-content:space-between; background:var(--bg); padding:6px 8px; border-radius:4px; border:1px solid var(--border); gap:10px; align-items:center;">
+                        <input type="text" id="editSubName-${item.id}-${sIdx}" value="${sub.name}" oninput="syncSubItems('${item.id}')" style="flex:1; padding:6px; min-width:100px;">
+                        <div style="display:flex; gap:10px; align-items:center;">
+                            <input type="text" class="math-input" id="editSubCost-${item.id}-${sIdx}" value="${sub.cost}" oninput="syncSubItems('${item.id}')" onblur="this.value=parseCostExpression(this.value); syncSubItems('${item.id}');" title="Cost or math formula" style="width:80px; padding:6px; text-align:right;">
+                            <button class="btn-danger" style="padding:6px 10px; font-size:0.9em; font-weight:bold;" onclick="deleteSubItem('${item.id}', ${sIdx})">X</button>
+                        </div>
+                    </div>
+                `).join('')}
+            </div>
+            <div style="display:flex; gap:6px; flex-wrap: wrap; align-items: center;">
+                <input type="text" id="subName-${item.id}" placeholder="Sub-item name" style="flex:1; min-width: 120px; padding: 8px;" onkeydown="if(event.key==='Enter') { addSubItem('${item.id}'); event.stopPropagation(); event.preventDefault(); }">
+                <div style="position:relative; display:inline-flex; align-items:center;">
+                    <input type="text" class="math-input" id="subCost-${item.id}" placeholder="Cost (e.g. 10+20)" title="Enter numbers or formula to sum (e.g. 15+20+35 or 15 20 35)" style="width:130px; padding:8px 30px 8px 8px;" oninput="updateSubCostPreview('${item.id}')" onkeydown="if(event.key==='Enter') { addSubItem('${item.id}'); event.stopPropagation(); event.preventDefault(); }">
+                    <button type="button" title="Multi-number Sum Calculator" onclick="toggleSumHelper('${item.id}')" style="position:absolute; right:2px; padding:3px 6px; font-size:0.9em; background:transparent; border:none; cursor:pointer; color:var(--accent); font-weight:bold;">∑</button>
+                </div>
+                <button onclick="addSubItem('${item.id}')" style="padding: 8px 14px; background: #2196f3; flex-shrink: 0; white-space: nowrap; font-weight:bold;">Add</button>
+            </div>
+            <div id="subCostPreview-${item.id}" style="font-size:0.85em; color:var(--accent); font-weight:bold; margin-top:4px; display:none;"></div>
+            <div id="sumHelperDrawer-${item.id}" style="display:none; margin-top:8px; padding:10px; background:rgba(0,0,0,0.25); border:1px solid var(--border); border-radius:6px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+                    <span style="font-size:0.85em; font-weight:bold; color:var(--text);">🔢 Sum Multiple Numbers</span>
+                    <button type="button" class="btn-secondary" style="padding:2px 6px; font-size:0.75em;" onclick="toggleSumHelper('${item.id}')">Close</button>
+                </div>
+                <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Type or paste lots of numbers below (separated by spaces, +, commas, or new lines):</div>
+                <textarea id="sumHelperText-${item.id}" placeholder="12.50&#10;45&#10;19.99&#10;30" style="width:100%; height:60px; font-family:monospace; font-size:0.85em; padding:6px; background:var(--bg); border:1px solid var(--border); border-radius:4px; color:var(--text); resize:vertical;" oninput="updateSumHelperPreview('${item.id}')"></textarea>
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
+                    <span id="sumHelperStats-${item.id}" style="font-weight:bold; color:var(--accent); font-size:0.9em;">Total: 0.00₾ (0 numbers)</span>
+                    <button type="button" style="padding:5px 12px; font-size:0.85em; background:var(--accent); font-weight:bold;" onclick="applySumHelperToSubCost('${item.id}')">Insert Sum</button>
+                </div>
+            </div>
+        </div>
+        
+        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; background: var(--bg); padding: 15px; border-radius: 6px; border: 1px solid var(--border); max-height: 150px; overflow-y: auto;" id="editTagsGroup-${item.id}">
+            ${state.tags.map(t => {
+                let isSel = item.tags.includes(t);
+                return `
+                <label style="cursor:pointer; margin:0;">
+                    <input type="checkbox" value="${t}" class="edit-tag-cb-${item.id}" ${isSel ? 'checked' : ''} style="display:none;" onchange="this.nextElementSibling.style.opacity = this.checked ? 1 : 0.4">
+                    <span class="tag-badge" style="opacity: ${isSel ? 1 : 0.4}; display:inline-block; padding: 6px 10px; font-size:0.9em;">${t}</span>
+                </label>`;
+            }).join('')}
+        </div>
+        
+        <div style="display:flex; align-items:center; gap:10px; margin-top:10px; border-top: 1px dashed var(--border); padding-top: 10px;">
+            <div style="display:flex; flex-wrap:wrap; gap: 6px; flex:1;">
+                ${quickColorsHtml}
+            </div>
+            <div style="display:flex; flex-direction:column; align-items:center; gap:2px;">
+                <span style="font-size:0.75em; color:#aaa;">Custom</span>
+                <input type="color" id="editColor-${item.id}" value="${item.color}" style="padding:0; width:35px; height:35px; cursor:pointer; border:none; background:transparent;">
+            </div>
+        </div>
+        <div style="margin-top:10px; border-top:1px dashed var(--border); padding-top:10px;">
+            <div style="font-size:0.85em; font-weight:bold; color:var(--accent); margin-bottom:5px;">Item History:</div>
+            <div style="max-height: 100px; overflow-y:auto; background:var(--bg); padding:5px 8px; border-radius:4px;">
+                ${itemHistHtml}
+            </div>
+        </div>
+    </div>`;
+        } else {
+            let hasSubItems = item.subItems && item.subItems.length > 0;
+            let conversionHtml = item.currency === 'USD' ? `<span style="font-size:0.85em; color:#aaa; margin-left:5px;">(~${fmt(toGEL(item.qty * item.cost, 'USD'))}₾)</span>` : '';
+            return `
+    <div class="page-item-card ${item.done ? 'done' : ''}" style="border-color: ${item.color}"
+         onclick="toggleEditItem('${item.id}')" draggable="true" ondragstart="pageItemDragStart(event, '${item.id}')" 
+         ondragover="event.preventDefault()" ondrop="pageItemDrop(event, '${item.id}')">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <strong style="font-size: 1.2em; color: ${item.isIncome ? 'var(--accent)' : 'inherit'}">${item.isIncome ? '➕' : ''} ${item.name}</strong>
+            <div>
+                <button class="btn-danger" style="padding: 4px 8px;" onclick="deleteItem('${item.id}'); event.stopPropagation();">X</button>
+            </div>
+        </div>
+        <div style="font-size: 1.1em; margin-bottom: 10px;">${item.qty}x ${fmtCurr(item.cost, item.currency)} = <b style="font-size: 1.2em;">${fmtCurr(item.qty * item.cost, item.currency)}</b> ${conversionHtml}</div>
+        
+        ${hasSubItems ? `
+            <div style="margin: 10px 0; background: var(--bg); padding: 10px; border-radius: 6px; border: 1px solid var(--border);">
+                <div style="font-size: 0.8em; color: var(--accent); margin-bottom: 6px; font-weight:bold; letter-spacing:1px; text-transform: uppercase;">Included Items:</div>
+                <ul style="margin: 0; padding-left: 20px; font-size: 0.9em; color: var(--text);">
+                    ${item.subItems.map(s => `<li style="margin-bottom:3px;">${s.name} - <strong>${s.cost}</strong></li>`).join('')}
+                </ul>
+            </div>
+        ` : ''}
+
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; gap:4px; flex-wrap:wrap;">${item.tags.map(t => `<span class="tag-badge" onclick="event.stopPropagation();">${t}</span>`).join('')}</div>
+            <label style="cursor:pointer;" onclick="event.stopPropagation();"><input type="checkbox" ${item.done ? 'checked' : ''} onchange="toggleDone('${activeMonth}', '${item.id}');"> Mark Done</label>
+        </div>
+    </div>`;
+        }
+    };
+
+    
+    
+    let allTags = [...state.tags];
+    let hasUntagged = items.some(i => !i.tags || i.tags.length === 0);
+    if (hasUntagged && !allTags.includes("Untagged")) {
+        allTags.push("Untagged");
+    }
+
+    let searchVal = (document.getElementById('monthTagSearchInput')?.value || '').toLowerCase().trim();
+
+    // Group items into tagStats and apply inner item sorting
+    let tagStats = allTags.map(t => {
+        let tagItems = items.filter(i => {
+            if (t === "Untagged") return !i.tags || i.tags.length === 0;
+            return i.tags && i.tags.includes(t);
+        });
+
+        // Sort items inside this tag
+        if (sortType === 'costDesc') {
+            tagItems.sort((a, b) => toGEL(b.cost * b.qty, b.currency) - toGEL(a.cost * a.qty, a.currency));
+        } else if (sortType === 'costAsc') {
+            tagItems.sort((a, b) => toGEL(a.cost * a.qty, a.currency) - toGEL(b.cost * b.qty, b.currency));
+        } else if (sortType === 'name') {
+            tagItems.sort((a, b) => a.name.localeCompare(b.name));
+        }
+
+        let exps = tagItems.filter(i => !i.isIncome);
+        let incs = tagItems.filter(i => i.isIncome);
+        let spent = exps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
+        let inc = incs.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
+        return {
+            tag: t,
+            items: tagItems,
+            expenses: exps,
+            incomes: incs,
+            spent: fmt(spent),
+            income: fmt(inc),
+            count: tagItems.length
+        };
+    });
+
+    // Sort tag sections
+    if (sortType === 'tag') {
+        tagStats.sort((a, b) => a.tag.localeCompare(b.tag));
+    } else if (sortType === 'costAsc') {
+        tagStats.sort((a, b) => {
+            if (a.count > 0 && b.count === 0) return -1;
+            if (b.count > 0 && a.count === 0) return 1;
+            if (a.spent !== b.spent) return a.spent - b.spent;
+            return a.tag.localeCompare(b.tag);
+        });
+    } else {
+        // 'topSpent', 'costDesc', 'name'
+        tagStats.sort((a, b) => {
+            if (b.spent !== a.spent) return b.spent - a.spent;
+            if (b.count !== a.count) return b.count - a.count;
+            return a.tag.localeCompare(b.tag);
+        });
+    }
+
+    let filteredTagStats = tagStats.filter(ts => {
+        if (hideEmptyMonthTags && ts.count === 0) return false;
+        if (!searchVal) return true;
+        if (ts.tag.toLowerCase().includes(searchVal)) return true;
+        return ts.items.some(i => i.name.toLowerCase().includes(searchVal));
+    });
+
+    let badgeEl = document.getElementById('monthTagCountBadge');
+    if (badgeEl) {
+        let activeCount = tagStats.filter(ts => ts.count > 0).length;
+        badgeEl.innerText = `Showing ${filteredTagStats.length} of ${allTags.length} tags (${activeCount} with items)`;
+    }
+
+    if (filteredTagStats.length === 0) {
+        container.innerHTML = `<div style="padding:30px; text-align:center; color:#aaa; font-size:1.1em; background:var(--panel); border-radius:8px; border:1px dashed var(--border);">No tags match "${searchVal}". Click "Manage Tags" above to create one.</div>`;
+        return;
+    }
+
+    container.innerHTML = filteredTagStats.map(ts => {
+        let t = ts.tag;
+        let tagIdx = state.tags.indexOf(t);
+        let tagColor = t === "Untagged" ? "#888888" : (presetColors[tagIdx % presetColors.length] || "var(--accent)");
+        let itemsHtml = ts.items.map(renderCard).join('');
+
+        return `
+        <div class="month-tag-section" id="tagSection-${t}">
+            <div class="month-tag-header">
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <span class="tag-badge" style="font-size:1.05em; padding:6px 14px; font-weight:bold; border-left:4px solid ${tagColor};">${t}</span>
+                    <span style="font-size:0.95em; color:var(--text);">
+                        Total Spent: <strong class="${ts.spent > 0 ? 'neg' : ''}">${ts.spent}₾</strong>
+                        ${ts.income > 0 ? ` | Inflow: <strong class="pos">+${ts.income}₾</strong>` : ''}
+                        <span style="color:#aaa; font-size:0.85em; margin-left:4px;">(${ts.count} item${ts.count !== 1 ? 's' : ''})</span>
+                    </span>
+                </div>
+            </div>
+
+            <!-- Inline Quick Add into this Tag -->
+            <div class="month-tag-quick-add">
+                <span style="font-size:0.85em; font-weight:bold; color:var(--accent);">➕ Quick Add:</span>
+                <input type="text" id="quickItemName-${t}" placeholder="Item name (e.g. Bag)" style="flex:1; min-width:140px;" onkeydown="if(event.key==='Enter') addQuickItemToTag('${t}')">
+                <input type="text" class="math-input" id="quickItemCost-${t}" placeholder="Cost (e.g. 10)" style="width:90px;" onkeydown="if(event.key==='Enter') addQuickItemToTag('${t}')">
+                <select id="quickItemCurr-${t}" style="width:55px;">
+                    <option value="GEL">₾</option>
+                    <option value="USD">$</option>
+                </select>
+                <select id="quickItemType-${t}" style="width:110px;">
+                    <option value="expense">➖ Expense</option>
+                    <option value="income">➕ Income</option>
+                </select>
+                <button onclick="addQuickItemToTag('${t}')" style="background:var(--accent); color:white; font-weight:bold; padding:8px 14px; white-space:nowrap;">+ Add to ${t}</button>
+            </div>
+
+            <!-- Items List (Layout mode: grid vs vertical) -->
+            ${ts.count > 0 ? `
+            <div class="month-tag-items-container ${layoutClass}">
+                ${itemsHtml}
+            </div>` : `
+            <div class="month-tag-empty-placeholder">
+                <span>🏷️ No items under <strong>${t}</strong> in this month yet. Use the quick input above to add one!</span>
+            </div>`}
+        </div>`;
+    }).join('');
+}
+function toggleEditItem(id) { let item = getActiveItemsArray().find(i => i.id === id); if (item) { item.isEditing = !item.isEditing; renderPageItems(); } }
+
+function saveEditItem(id) {
+    syncSubItems(id);
+    let item = getActiveItemsArray().find(i => i.id === id);
+    if (item) {
+        let newName = document.getElementById(`editName-${id}`).value;
+
+        let hasSubItems = item.subItems && item.subItems.length > 0;
+        let newCost = hasSubItems ? item.cost : parseCostExpression(document.getElementById(`editCost-${id}`).value);
+
+        if (item.name !== newName || (!hasSubItems && item.cost !== newCost)) {
+            logHistory(id, newName, 'EDIT', `Changed properties (Name: ${item.name}->${newName}, Cost: ${item.cost}->${newCost})`);
+        }
+
+        item.name = newName;
+        if (!hasSubItems) item.cost = newCost;
+
+        item.qty = parseFloat(document.getElementById(`editQty-${id}`).value) || 1;
+        item.isIncome = document.getElementById(`editType-${id}`).value === 'income';
+        item.currency = document.getElementById(`editCurrency-${id}`).value;
+        item.color = document.getElementById(`editColor-${id}`).value;
+        let checkboxes = document.querySelectorAll(`.edit-tag-cb-${id}:checked`);
+        item.tags = Array.from(checkboxes).map(cb => cb.value);
+        item.isEditing = false; renderPageItems(); autoSave();
+    }
+}
+
+function deleteItem(id) {
+    if (confirm("Are you sure you want to delete this entry?")) {
+        let arr = getActiveItemsArray();
+        let idx = arr.findIndex(i => i.id === id);
+        let item = arr[idx];
+
+        logHistory(id, item.name, 'DELETE', `Item deleted (${item.cost} ${item.currency})`);
+
+        arr.splice(idx, 1);
+        renderPageItems();
+        autoSave();
+    }
+}
+
+function toggleDone(targetMonth, id) {
+    let arr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items;
+    let item = arr.find(i => i.id === id);
+    if (item) {
+        item.done = !item.done;
+        logHistory(id, item.name, 'EDIT', `Marked as ${item.done ? 'Done' : 'Pending'}`);
+    }
+    if (activeMonth === targetMonth) renderPageItems(); else { renderBoard(); renderExtras(); }
+    autoSave();
+}
+
+function dashDragStart(ev, id, sourceMonth) { draggedDashItemId = id; draggedDashSourceMonth = sourceMonth; ev.dataTransfer.setData("id", id); ev.dataTransfer.setData("sourceMonth", sourceMonth); }
+function dropToMonth(ev, targetMonth) { let id = ev.dataTransfer.getData("id"); let sourceMonth = ev.dataTransfer.getData("sourceMonth"); if (sourceMonth && sourceMonth !== targetMonth) { let sArr = sourceMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][sourceMonth].items; let tArr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items; tArr.push(sArr.splice(sArr.findIndex(i => i.id === id), 1)[0]); renderBoard(); renderExtras(); } }
+function dashDropOnItem(ev, targetId, targetMonth) { ev.preventDefault(); ev.stopPropagation(); if (!draggedDashItemId) return; let sArr = draggedDashSourceMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][draggedDashSourceMonth].items; let tArr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items; let dIdx = sArr.findIndex(i => i.id === draggedDashItemId); let [draggedItem] = sArr.splice(dIdx, 1); let tIdx = tArr.findIndex(i => i.id === targetId); tArr.splice(tIdx, 0, draggedItem); draggedDashItemId = null; draggedDashSourceMonth = null; renderBoard(); renderExtras(); autoSave(); }
+function pageItemDragStart(ev, id) { draggedPageItemId = id; }
+function pageItemDrop(ev, targetId) { ev.preventDefault(); if (draggedPageItemId === targetId || !draggedPageItemId) return; let items = getActiveItemsArray(); let dIdx = items.findIndex(i => i.id === draggedPageItemId); let tIdx = items.findIndex(i => i.id === targetId); items.splice(tIdx, 0, items.splice(dIdx, 1)[0]); draggedPageItemId = null; document.getElementById('pageSort').value = 'none'; renderPageItems(); autoSave(); }
+
+function openTagsModal() { document.getElementById('tagsModal').style.display = 'flex'; renderTags(); }
+function renderTags() {
+    let searchVal = (document.getElementById('tagsModalSearch') ? document.getElementById('tagsModalSearch').value : '').toLowerCase();
+    let filtered = state.tags.map((t, i) => ({ name: t, idx: i })).filter(o => !searchVal || o.name.toLowerCase().includes(searchVal));
+    document.getElementById('tagList').innerHTML = filtered.map(o => `<li style="margin-bottom: 8px; display:flex; justify-content:space-between; background:var(--card); padding:8px 12px; border-radius:4px; border:1px solid var(--border);">${o.name} <button class="btn-danger" style="padding: 2px 6px;" onclick="removeTag(${o.idx})">Del</button></li>`).join('');
+    if (filtered.length === 0 && searchVal) {
+        document.getElementById('tagList').innerHTML = '<li style="color:#aaa; padding: 12px; text-align:center;">No tags match "' + searchVal + '" — you can add it above!</li>';
+    }
+    updateTagSelects();
+}
+function addTag() { let t = document.getElementById('newTag').value.trim(); if (t && !state.tags.includes(t)) { state.tags.push(t); state.tags.sort((a, b) => a.localeCompare(b)); document.getElementById('newTag').value = ''; renderTags(); autoSave(); } }
+function removeTag(idx) { state.tags.splice(idx, 1); renderTags(); autoSave(); }
+function updateTagSelects() { renderNewEntryTags(); }
+
+function initColorPicker() { document.getElementById('colorPicker').innerHTML = presetColors.map(c => `<div class="color-swatch" style="background:${c}" onclick="selectColor(this, '${c}')"></div>`).join(''); selectColor(document.getElementById('colorPicker').firstElementChild, presetColors[0]); }
+function selectColor(elem, color) { document.querySelectorAll('#colorPicker .color-swatch').forEach(e => e.classList.remove('selected')); if (elem) elem.classList.add('selected'); selectedColor = color; document.getElementById('customColor').value = color; }
+function selectCustomColor(color) { document.querySelectorAll('#colorPicker .color-swatch').forEach(e => e.classList.remove('selected')); selectedColor = color; }
+
+
+function openAnalyticsPage() {
+    document.getElementById('dashboardView').style.display = 'none';
+    if (activeMonth) document.getElementById('monthView').style.display = 'none';
+    let showBtn = document.getElementById('showFooterBtn');
+    if (showBtn) showBtn.style.display = 'none';
+    document.getElementById('analyticsView').style.display = 'flex';
+
+    if (!analyticsInitialized) {
+        let fDate = getFinancialDate();
+        aYearStart = fDate.year;
+        aYearEnd = fDate.year;
+        let limitCb = document.getElementById('aUpToCurrent');
+        if (limitCb) limitCb.checked = false;
+        aActiveTags = [...state.tags, "Untagged", "Base Salary"];
+        renderAnalyticsUI(true);
+        analyticsInitialized = true;
+    } else {
+        renderAnalyticsUI(false);
+    }
+}
+
+function closeAnalyticsPage() {
+    document.getElementById('analyticsView').style.display = 'none';
+    if (activeMonth) {
+        document.getElementById('monthView').style.display = 'flex';
+        renderPageItems();
+    } else {
+        document.getElementById('dashboardView').style.display = 'flex';
+        renderBoard();
+        renderExtras();
+    }
+}
+
+function setAnalyticsType(type) {
+    analyticsType = type;
+    triggerAnalytics();
+}
+
+function selectAnalyticsPreset(preset) {
+    let yArr = Object.keys(state.years).map(Number);
+    let minY = yArr.length > 0 ? Math.min(...yArr) : currentYear;
+    let maxY = yArr.length > 0 ? Math.max(...yArr) : currentYear;
+
+    let yFromObj = document.getElementById('aYearFrom');
+    let yToObj = document.getElementById('aYearTo');
+    let mFromObj = document.getElementById('aMonthFrom');
+    let mToObj = document.getElementById('aMonthTo');
+
+    if (preset === 'this_year') {
+        yFromObj.value = currentYear;
+        yToObj.value = currentYear;
+        mFromObj.value = "0";
+        mToObj.value = "11";
+    } else if (preset === 'all_time') {
+        yFromObj.value = minY;
+        yToObj.value = maxY;
+        mFromObj.value = "0";
+        mToObj.value = "11";
+    } else if (preset === 'last_6_months') {
+        let fDate = getFinancialDate();
+        let endM = fDate.monthIdx;
+        let endY = fDate.year;
+        let startM = endM - 5;
+        let startY = endY;
+        if (startM < 0) { startM += 12; startY -= 1; }
+        yFromObj.value = startY;
+        yToObj.value = endY;
+        mFromObj.value = startM.toString();
+        mToObj.value = endM.toString();
+    }
+    triggerAnalytics();
+}
+
+function toggleAnalyticsTag(t) {
+    if (aActiveTags.includes(t)) aActiveTags = aActiveTags.filter(x => x !== t);
+    else aActiveTags.push(t);
+    triggerAnalytics();
+}
+
+function selectAllYearsAnalytics() {
+    selectAnalyticsPreset('all_time');
+}
+
+function triggerAnalytics() { renderAnalyticsUI(false); }
+
+function renderAnalyticsUI(initSelects = false) {
+    let years = Object.keys(state.years).sort();
+    let ySelHtml = years.map(y => `<option value="${y}">${y}</option>`).join('');
+    let mSelHtml = months.map((m, i) => `<option value="${i}">${m}</option>`).join('');
+
+    let yFromObj = document.getElementById('aYearFrom');
+    let yToObj = document.getElementById('aYearTo');
+    let mFromObj = document.getElementById('aMonthFrom');
+    let mToObj = document.getElementById('aMonthTo');
+
+    if (!yFromObj.innerHTML) { yFromObj.innerHTML = ySelHtml; yToObj.innerHTML = ySelHtml; }
+    if (!mFromObj.innerHTML) { mFromObj.innerHTML = mSelHtml; mToObj.innerHTML = mSelHtml; }
+
+    if (initSelects) {
+        yFromObj.value = aYearStart; yToObj.value = aYearEnd;
+        mFromObj.value = "0"; mToObj.value = "11";
+    }
+
+    aYearStart = parseInt(yFromObj.value);
+    aYearEnd = parseInt(yToObj.value);
+    let aMonthStartIdx = parseInt(mFromObj.value);
+    let aMonthEndIdx = parseInt(mToObj.value);
+
+    let targetFilter = document.getElementById('analyticsTarget').value;
+    let groupBy = document.getElementById('analyticsGroup').value;
+    let statusFilter = document.getElementById('analyticsStatus').value || 'all';
+    let sortMode = document.getElementById('analyticsSort').value || 'valDesc';
+    let limitToCurrent = document.getElementById('aUpToCurrent').checked;
+
+    // Highlight active chart type pill
+    document.querySelectorAll('.chart-pill').forEach(b => b.classList.remove('active'));
+    if (analyticsType === 'bar' && document.getElementById('pillBar')) document.getElementById('pillBar').classList.add('active');
+    if (analyticsType === 'pie' && document.getElementById('pillPie')) document.getElementById('pillPie').classList.add('active');
+    if (analyticsType === 'pyramid' && document.getElementById('pillPyramid')) document.getElementById('pillPyramid').classList.add('active');
+
+    let displayTags = [...state.tags, "Untagged"];
+    if (targetFilter === 'income') displayTags.push("Base Salary");
+
+    let totals = {};
+    let counts = {};
+    let colors = {};
+    let grandTotal = 0;
+    let totalMonthsCount = 0;
+    let totalItemsMatched = 0;
+
+    let fDate = getFinancialDate();
+    let currentMonthVal = fDate.year * 100 + fDate.monthIdx;
+    let startVal = Math.min(aYearStart, aYearEnd) * 100 + aMonthStartIdx;
+    let endVal = Math.max(aYearStart, aYearEnd) * 100 + aMonthEndIdx;
+
+    for (let y = Math.min(aYearStart, aYearEnd); y <= Math.max(aYearStart, aYearEnd); y++) {
+        if (!state.years[y]) continue;
+        let yearlySal = state.years[y].yearlySalary || 0;
+
+        months.forEach((m, mIdx) => {
+            let loopVal = y * 100 + mIdx;
+            if (loopVal < startVal || loopVal > endVal) return;
+            if (limitToCurrent && loopVal > currentMonthVal) return;
+
+            totalMonthsCount++;
+
+            let mData = state.years[y][m];
+            let monthSal = mData.salary !== null ? mData.salary : yearlySal;
+
+            if (targetFilter === 'income' && statusFilter !== 'planned' && aActiveTags.includes("Base Salary")) {
+                if (groupBy === 'tag') {
+                    totals["Base Salary"] = (totals["Base Salary"] || 0) + monthSal;
+                    counts["Base Salary"] = (counts["Base Salary"] || 0) + 1;
+                    colors["Base Salary"] = "#d946ef";
+                } else if (groupBy === 'color') {
+                    totals["#d946ef"] = (totals["#d946ef"] || 0) + monthSal;
+                    counts["#d946ef"] = (counts["#d946ef"] || 0) + 1;
+                    colors["#d946ef"] = "#d946ef";
+                } else if (groupBy === 'month') {
+                    totals[m] = (totals[m] || 0) + monthSal;
+                    counts[m] = (counts[m] || 0) + 1;
+                    colors[m] = presetColors[months.indexOf(m) % presetColors.length];
+                }
+                grandTotal += monthSal;
+                totalItemsMatched++;
+            }
+
+            mData.items.forEach(item => {
+                let costInGEL = toGEL(item.cost * item.qty, item.currency);
+                if (statusFilter === 'done' && !item.done) return;
+                if (statusFilter === 'planned' && item.done) return;
+                if (targetFilter === 'expenses' && item.isIncome) return;
+                if (targetFilter === 'income' && !item.isIncome) return;
+
+                if (groupBy === 'tag') {
+                    let validTags = item.tags.filter(t => aActiveTags.includes(t));
+                    if (item.tags.length === 0 && aActiveTags.includes("Untagged")) validTags = ["Untagged"];
+                    if (validTags.length === 0) return;
+
+                    let splitCost = costInGEL / (item.tags.length || 1);
+                    validTags.forEach(t => {
+                        totals[t] = (totals[t] || 0) + splitCost;
+                        counts[t] = (counts[t] || 0) + 1;
+                        let tagIdx = state.tags.indexOf(t);
+                        colors[t] = t === "Untagged" ? "#888888" : (presetColors[tagIdx % presetColors.length] || "#888");
+                    });
+                    grandTotal += costInGEL;
+                    totalItemsMatched++;
+                } else if (groupBy === 'color') {
+                    let hasValidTag = item.tags.some(t => aActiveTags.includes(t)) || (item.tags.length === 0 && aActiveTags.includes("Untagged"));
+                    if (!hasValidTag) return;
+                    let key = item.color;
+                    totals[key] = (totals[key] || 0) + costInGEL;
+                    counts[key] = (counts[key] || 0) + 1;
+                    colors[key] = item.color;
+                    grandTotal += costInGEL;
+                    totalItemsMatched++;
+                } else if (groupBy === 'month') {
+                    let hasValidTag = item.tags.some(t => aActiveTags.includes(t)) || (item.tags.length === 0 && aActiveTags.includes("Untagged"));
+                    if (!hasValidTag) return;
+                    let key = m;
+                    totals[key] = (totals[key] || 0) + costInGEL;
+                    counts[key] = (counts[key] || 0) + 1;
+                    colors[key] = presetColors[months.indexOf(m) % presetColors.length];
+                    grandTotal += costInGEL;
+                    totalItemsMatched++;
+                }
+            });
+        });
+    }
+
+    displayTags.sort((a, b) => {
+        if (groupBy === 'tag') {
+            if (sortMode === 'valDesc') return (totals[b] || 0) - (totals[a] || 0);
+            if (sortMode === 'valAsc') return (totals[a] || 0) - (totals[b] || 0);
+        }
+        return a.localeCompare(b);
+    });
+
+    let analyticsSearchVal = (document.getElementById('analyticsTagSearch') ? document.getElementById('analyticsTagSearch').value : '').toLowerCase();
+    let filteredDisplayTags = displayTags.filter(t => !analyticsSearchVal || t.toLowerCase().includes(analyticsSearchVal));
+    let tagsFilterHtml = filteredDisplayTags.map(t => {
+        let isSel = aActiveTags.includes(t);
+        return `<span class="tag-badge" style="opacity: ${isSel ? 1 : 0.35}; cursor:pointer; padding: 5px 10px; font-size: 0.85em; border: 1px solid ${isSel ? 'var(--accent)' : 'var(--border)'};" onclick="toggleAnalyticsTag('${t}')">${t}</span>`;
+    }).join('');
+    if (filteredDisplayTags.length === 0 && analyticsSearchVal) {
+        tagsFilterHtml = '<span style="color:#aaa; font-size:0.9em;">No tags match "' + analyticsSearchVal + '"</span>';
+    }
+    document.getElementById('analyticsTagsFilter').innerHTML = tagsFilterHtml;
+
+    let actualMonths = totalMonthsCount || 1;
+    let labelMode = targetFilter === 'income' ? 'Income' : 'Expenses';
+
+    // Find top category
+    let topCat = 'None';
+    let topVal = 0;
+    Object.keys(totals).forEach(k => {
+        if (totals[k] > topVal) { topVal = totals[k]; topCat = k; }
+    });
+
+    // Render KPI bar matching index2.html
+    let kpiBar = document.getElementById('analyticsKpiBar');
+    if (kpiBar) {
+        kpiBar.innerHTML = `
+        <div class="analytics-kpi-card">
+            <div class="analytics-kpi-label">Total Filtered ${labelMode}</div>
+            <div class="analytics-kpi-value ${targetFilter === 'income' ? 'pos' : 'neg'}">${fmt(grandTotal)}₾</div>
+            <div style="font-size:0.75em; color:#aaa; margin-top:2px;">${totalItemsMatched} matching record${totalItemsMatched !== 1 ? 's' : ''}</div>
+        </div>
+        <div class="analytics-kpi-card">
+            <div class="analytics-kpi-label">Monthly Average (${totalMonthsCount} mos)</div>
+            <div class="analytics-kpi-value">${fmt(grandTotal / actualMonths)}₾/mo</div>
+            <div style="font-size:0.75em; color:#aaa; margin-top:2px;">Across ${actualMonths} month period</div>
+        </div>
+        <div class="analytics-kpi-card">
+            <div class="analytics-kpi-label">Top Category (${labelMode})</div>
+            <div class="analytics-kpi-value" style="font-size:1.2em; color:var(--accent);">${topCat}</div>
+            <div style="font-size:0.75em; color:#aaa; margin-top:2px;">${fmt(topVal)}₾ (${grandTotal > 0 ? ((topVal / grandTotal) * 100).toFixed(1) : 0}% of total)</div>
+        </div>`;
+    }
+
+    let chartContainer = document.getElementById('analyticsContent');
+    if (grandTotal === 0) {
+        chartContainer.innerHTML = `<div style="color:#aaa; text-align:center; padding:40px; font-size:1.1em;">No data matches your selected filters. Try selecting more tags or a broader date range.</div>`;
+        return;
+    }
+
+    let sortedKeys = Object.keys(totals);
+    if (groupBy === 'month' && sortMode === 'valDesc') { sortedKeys.sort((a, b) => totals[b] - totals[a]); }
+    else if (groupBy === 'month' && sortMode === 'valAsc') { sortedKeys.sort((a, b) => totals[a] - totals[b]); }
+    else if (groupBy === 'month') { sortedKeys.sort((a, b) => months.indexOf(a) - months.indexOf(b)); }
+    else {
+        if (sortMode === 'valDesc') sortedKeys.sort((a, b) => totals[b] - totals[a]);
+        if (sortMode === 'valAsc') sortedKeys.sort((a, b) => totals[a] - totals[b]);
+        if (sortMode === 'alpha') sortedKeys.sort((a, b) => a.localeCompare(b));
+    }
+
+    let html = '';
+    if (analyticsType === 'bar') {
+        html += `<div style="display:flex; flex-direction:column; gap:16px;">`;
+        sortedKeys.forEach(key => {
+            let val = totals[key];
+            if (val > 0) {
+                let pct = ((val / grandTotal) * 100).toFixed(1);
+                let label = groupBy === 'tag' ? key : (groupBy === 'month' ? key : 'Color Group');
+                let count = counts[key] || 0;
+                html += `
+                <div>
+                    <div style="display:flex; justify-content:space-between; margin-bottom:6px; font-size:0.95em; flex-wrap:wrap; gap:4px;">
+                        <strong><span class="legend-color" style="background:${colors[key]};"></span>${label} <span style="color:#aaa; font-size:0.85em; font-weight:normal;">(${count} items)</span></strong>
+                        <span><strong>${fmt(val)}₾</strong> (${pct}%) · Avg: ${fmt(val / actualMonths)}₾/mo</span>
+                    </div>
+                    <div style="background:var(--bg); width:100%; height:12px; border-radius:6px; overflow:hidden; border:1px solid var(--border);">
+                        <div style="background:${colors[key]}; width:${pct}%; height:100%; border-radius:6px; transition:width 0.4s ease;"></div>
+                    </div>
+                </div>`;
+            }
+        });
+        html += `</div>`;
+    } else if (analyticsType === 'pie') {
+        let conic = [];
+        let acc = 0;
+        let legendHtml = `<div style="display:flex; flex-direction:column; gap:8px; margin-top:20px;">`;
+        sortedKeys.forEach(key => {
+            let val = totals[key];
+            if (val > 0) {
+                let pctNum = (val / grandTotal) * 100;
+                conic.push(`${colors[key]} ${acc}% ${acc + pctNum}%`);
+                let label = groupBy === 'tag' ? key : (groupBy === 'month' ? key : 'Color Group');
+                legendHtml += `
+                <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.9em; border-bottom:1px solid var(--border); padding-bottom:6px;">
+                    <div><span class="legend-color" style="background:${colors[key]};"></span><strong>${label}</strong></div>
+                    <div><strong>${fmt(val)}₾</strong> <span style="color:var(--accent); font-weight:bold;">(${pctNum.toFixed(1)}%)</span> <span style="color:#aaa; font-size:0.85em;">· ${fmt(val / actualMonths)}₾/mo</span></div>
+                </div>`;
+                acc += pctNum;
+            }
+        });
+        legendHtml += `</div>`;
+
+        html = `
+        <div style="display:flex; flex-direction:column; align-items:center;">
+            <div class="donut-container">
+                <div class="pie-chart" style="background: conic-gradient(${conic.join(', ')});"></div>
+                <div class="donut-center-cutout">
+                    <span style="font-size:0.7em; color:#aaa; text-transform:uppercase; font-weight:bold;">Total ${labelMode}</span>
+                    <strong style="font-size:1.15em; color:var(--text);">${fmt(grandTotal)}₾</strong>
+                </div>
+            </div>
+            <div style="width:100%; max-width:600px;">
+                ${legendHtml}
+            </div>
+        </div>`;
+    } else if (analyticsType === 'pyramid') {
+        let maxVal = Math.max(...Object.values(totals));
+        let pyramidHtml = `<div style="display:flex; flex-direction:column; align-items:center; gap:8px; width:100%; padding: 10px 0;">`;
+        sortedKeys.forEach((key, rIdx) => {
+            let val = totals[key];
+            if (val > 0) {
+                let pctOfTotal = ((val / grandTotal) * 100).toFixed(1);
+                let pctOfMax = Math.max(20, (val / maxVal) * 100);
+                let label = groupBy === 'tag' ? key : (groupBy === 'month' ? key : 'Color Group');
+                pyramidHtml += `
+                <div style="width: ${pctOfMax}%; min-width: 220px; background: ${colors[key]}; padding: 10px 16px; border-radius: 6px; display:flex; justify-content:space-between; align-items:center; color: white; font-weight: bold; text-shadow: 1px 1px 2px rgba(0,0,0,0.8); box-shadow: 0 4px 8px rgba(0,0,0,0.25);">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="background:rgba(0,0,0,0.3); padding:2px 6px; border-radius:3px; font-size:0.85em;">#${rIdx + 1}</span>
+                        <span>${label}</span>
+                    </div>
+                    <span style="font-size:0.9em; opacity:0.95;">${fmt(val)}₾ (${pctOfTotal}%)</span>
+                </div>`;
+            }
+        });
+        pyramidHtml += `</div>`;
+        html = pyramidHtml;
+    }
+
+    chartContainer.innerHTML = html;
+}
+function autoSave() {
+    if (document.getElementById('autosave').checked) {
+        localStorage.setItem('financeDataV10', JSON.stringify(state));
+        let d = new Date();
+        let el = document.getElementById('save-status');
+        el.innerText = `Autosaved ${d.getHours()}:${d.getMinutes().toString().padStart(2, '0')}`;
+    } else {
+        document.getElementById('save-status').innerText = 'Autosave Disabled';
+    }
+}
+
+function clearAllData() {
+    if (confirm("WARNING: Are you sure you want to delete all data? This cannot be undone!")) {
+        localStorage.removeItem('financeDataV10');
+        location.reload();
+    }
+}
+
+function exportJSON() { const dl = document.createElement('a'); dl.setAttribute("href", "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(state, null, 2))); dl.setAttribute("download", `planner_backup_${currentYear}.json`); dl.click(); }
+
+// --- IMPORT & MERGE DIFF ENGINE ---
+
+function itemsEqual(a, b) {
+    return a.name === b.name && a.cost === b.cost && a.qty === b.qty && a.isIncome === b.isIncome && a.currency === b.currency && a.done === b.done && a.color === b.color && JSON.stringify(a.tags) === JSON.stringify(b.tags) && JSON.stringify(a.subItems) === JSON.stringify(b.subItems);
+}
+
+function getFlatItems(st) {
+    let map = {};
+    if (st.years) {
+        for (let y in st.years) {
+            months.forEach(m => {
+                if (st.years[y][m] && st.years[y][m].items) {
+                    st.years[y][m].items.forEach(i => map[i.id] = { item: i, locStr: `${m} ${y}`, y: y, m: m });
+                }
+            });
+        }
+    }
+    if (st.longTerm && st.longTerm.items) {
+        st.longTerm.items.forEach(i => map[i.id] = { item: i, locStr: `Long Term`, y: null, m: 'LongTerm' });
+    }
+    return map;
+}
+
+function hasExistingData() {
+    let localMap = getFlatItems(state);
+    if (Object.keys(localMap).length > 0) return true;
+    if (state.piggyBanks && state.piggyBanks.length > 0) return true;
+    if (state.notes && state.notes.trim().length > 0) return true;
+    if (state.loans && state.loans.length > 0) return true;
+    return false;
+}
+
+function importJSON(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function (e) {
+        try {
+            let parsed = JSON.parse(e.target.result);
+            pendingImportData = parsed;
+            if (hasExistingData()) {
+                document.getElementById('importPromptModal').style.display = 'flex';
+            } else {
+                loadImportedDataDirectly(parsed);
+            }
+        } catch (err) {
+            alert("Invalid JSON file: " + err.message);
+        }
+    };
+    reader.readAsText(file);
+    event.target.value = '';
+}
+
+function confirmImportReplace() {
+    if (!pendingImportData) return;
+    document.getElementById('importPromptModal').style.display = 'none';
+    let data = pendingImportData;
+    pendingImportData = null;
+    loadImportedDataDirectly(data);
+    alert("Previous data was cleared and imported data loaded successfully!");
+}
+
+function confirmImportMerge() {
+    if (!pendingImportData) return;
+    document.getElementById('importPromptModal').style.display = 'none';
+    let data = pendingImportData;
+    pendingImportData = null;
+    startMergeProcess(data);
+}
+
+function cancelImport() {
+    pendingImportData = null;
+    document.getElementById('importPromptModal').style.display = 'none';
+}
+
+function loadImportedDataDirectly(imported) {
+    state = Object.assign({
+        theme: 'dark',
+        tags: ["Essentials", "Hardware", "Leisure", "Savings"],
+        years: {},
+        longTerm: { items: [] },
+        piggyBanks: [],
+        loans: [],
+        vaultLedger: [],
+        notes: "",
+        history: [],
+        settings: {
+            usdRate: 2.7,
+            enableSalaryDate: false,
+            salaryDate: 10,
+            boardLayout: 'grid',
+            gridScroll: false,
+            pageLayout: 'view-grid',
+            autosave: true
+        }
+    }, imported);
+
+    if (!state.loans) state.loans = [];
+    if (!state.vaultLedger) state.vaultLedger = [];
+    if (!state.history) state.history = [];
+
+    initUI();
+    autoSave();
+}
+
+function startMergeProcess(importedData) {
+    mergeConflicts = [];
+    mergeImportedData = importedData;
+
+    let localMap = getFlatItems(state);
+    let impMap = getFlatItems(importedData);
+
+    Object.keys(impMap).forEach(id => {
+        let imp = impMap[id];
+        let loc = localMap[id];
+        if (!loc) {
+            mergeConflicts.push({ id, type: 'item_new', imp, choice: 'import', title: `New Entry in ${imp.locStr}` });
+        } else if (!itemsEqual(loc.item, imp.item)) {
+            mergeConflicts.push({ id, type: 'item_mod', loc, imp, choice: 'import', title: `Modified Entry in ${imp.locStr}` });
+        }
+    });
+
+    Object.keys(localMap).forEach(id => {
+        if (!impMap[id]) {
+            let loc = localMap[id];
+            mergeConflicts.push({ id, type: 'item_del', loc, choice: 'local', title: `Missing in Import (from ${loc.locStr})` });
+        }
+    });
+
+    let localPig = {}; state.piggyBanks.forEach(p => localPig[p.id] = p);
+    let impPig = {}; (importedData.piggyBanks || []).forEach(p => impPig[p.id] = p);
+
+    Object.keys(impPig).forEach(id => {
+        let imp = impPig[id];
+        let loc = localPig[id];
+        if (!loc) { mergeConflicts.push({ id, type: 'pig_new', imp, choice: 'import', title: `New Piggy Bank` }); }
+        else if (loc.name !== imp.name || loc.balance !== imp.balance || loc.monthlyPlan !== imp.monthlyPlan) {
+            mergeConflicts.push({ id, type: 'pig_mod', loc, imp, choice: 'import', title: `Modified Piggy Bank` });
+        }
+    });
+    Object.keys(localPig).forEach(id => {
+        if (!impPig[id]) mergeConflicts.push({ id, type: 'pig_del', loc: localPig[id], choice: 'local', title: `Piggy Bank Missing in Import` });
+    });
+
+    if (mergeConflicts.length === 0) {
+        finalizeMerge();
+        alert("Sync Complete! Everything is up to date. No conflicts found.");
+        return;
+    }
+
+    renderMergeModal();
+    document.getElementById('mergeModal').style.display = 'flex';
+}
+
+function setMergeChoice(id, choice) {
+    let conf = mergeConflicts.find(c => c.id === id);
+    if (conf) conf.choice = choice;
+    renderMergeModal();
+}
+
+function setAllMergeChoices(choice) {
+    mergeConflicts.forEach(c => c.choice = choice);
+    renderMergeModal();
+}
+
+function renderMergeModal() {
+    let html = '';
+    mergeConflicts.forEach(conf => {
+        let badgeClass = conf.type.includes('new') ? 'new' : (conf.type.includes('mod') ? 'mod' : 'del');
+        let badgeText = conf.type.includes('new') ? 'NEW (IN IMPORT)' : (conf.type.includes('mod') ? 'MODIFIED' : 'NOT IN IMPORT');
+
+        let details = '';
+        if (conf.type === 'item_new') {
+            details = `<div style="color:#aaa;">➕ ${conf.imp.item.name} | ${conf.imp.item.cost}₾ | Done: ${conf.imp.item.done ? 'Yes' : 'No'}</div>`;
+        } else if (conf.type === 'item_mod') {
+            details = `
+        <div style="color:#aaa; text-decoration: line-through;">Local: ${conf.loc.item.name} | ${conf.loc.item.cost}₾ | Done: ${conf.loc.item.done ? 'Yes' : 'No'}</div>
+        <div style="color:var(--text);">Import: ${conf.imp.item.name} | ${conf.imp.item.cost}₾ | Done: ${conf.imp.item.done ? 'Yes' : 'No'}</div>
+    `;
+        } else if (conf.type === 'item_del') {
+            details = `<div style="color:#aaa;">Existing Local: ${conf.loc.item.name} | ${conf.loc.item.cost}₾ | Done: ${conf.loc.item.done ? 'Yes' : 'No'}</div>`;
+        } else if (conf.type === 'pig_new') {
+            details = `<div style="color:#aaa;">➕ Vault: ${conf.imp.name} | Bal: ${conf.imp.balance}₾</div>`;
+        } else if (conf.type === 'pig_mod') {
+            details = `
+        <div style="color:#aaa; text-decoration: line-through;">Local Vault: ${conf.loc.name} | Bal: ${conf.loc.balance}₾</div>
+        <div style="color:var(--text);">Import Vault: ${conf.imp.name} | Bal: ${conf.imp.balance}₾</div>
+    `;
+        } else if (conf.type === 'pig_del') {
+            details = `<div style="color:#aaa;">Existing Local Vault: ${conf.loc.name} | Bal: ${conf.loc.balance}₾</div>`;
+        }
+
+        html += `
+<div class="merge-card ${badgeClass}">
+    <div style="font-weight:bold;"><span class="merge-badge" style="background: ${badgeClass === 'new' ? '#2196f3' : (badgeClass === 'mod' ? '#ff9800' : '#f44336')}">${badgeText}</span>${conf.title}</div>
+    ${details}
+    <div style="display:flex; gap: 10px; margin-top: 5px;">
+        <div class="btn-merge-choice ${conf.choice === 'local' ? 'active' : ''}" onclick="setMergeChoice('${conf.id}', 'local')">Keep Local Version</div>
+        <div class="btn-merge-choice ${conf.choice === 'import' ? 'active' : ''}" onclick="setMergeChoice('${conf.id}', 'import')">${badgeClass === 'del' ? 'Accept Deletion' : 'Use Imported Version'}</div>
+    </div>
+</div>`;
+    });
+    document.getElementById('mergeContent').innerHTML = html;
+}
+
+function applyMerge() {
+    finalizeMerge();
+    document.getElementById('mergeModal').style.display = 'none';
+
+    currentYear = getFinancialDate().year;
+    document.getElementById('yearDisplay').innerText = currentYear;
+    autoSave();
+    initUI();
+    if (activeMonth) { closeMonthPage(); openMonthPage(activeMonth); }
+
+    let el = document.getElementById('save-status');
+    el.innerText = `Merge Completed!`;
+    el.style.color = "var(--accent)";
+    setTimeout(() => { autoSave(); el.style.color = "#aaa"; }, 3000);
+}
+
+function finalizeMerge() {
+    let newState = JSON.parse(JSON.stringify(state));
+    let imp = mergeImportedData;
+
+    if (imp.settings) {
+        newState.settings = { ...newState.settings, ...imp.settings };
+    }
+
+    if (imp.years) {
+        Object.keys(imp.years).forEach(y => {
+            if (newState.years[y] && imp.years[y].yearlySalary !== undefined) {
+                newState.years[y].yearlySalary = imp.years[y].yearlySalary;
+            }
+        });
+    }
+
+    if (imp.tags) { imp.tags.forEach(t => { if (!newState.tags.includes(t)) newState.tags.push(t); }); }
+    if (imp.notes && newState.notes !== imp.notes) { newState.notes = newState.notes ? newState.notes + "\n\n--- IMPORTED NOTE ---\n" + imp.notes : imp.notes; }
+
+    if (imp.history) {
+        let existingIds = new Set(newState.history.map(h => h.id));
+        imp.history.forEach(h => {
+            if (!existingIds.has(h.id)) {
+                newState.history.push(h);
+                existingIds.add(h.id);
+            }
+        });
+        newState.history.sort((a, b) => b.time - a.time);
+        if (newState.history.length > 500) newState.history.length = 500;
+    }
+
+    mergeConflicts.forEach(conf => {
+        if (conf.choice === 'import') {
+            if (conf.type === 'item_new') {
+                if (conf.imp.m === 'LongTerm') {
+                    if (!newState.longTerm) newState.longTerm = { items: [] };
+                    newState.longTerm.items.push(conf.imp.item);
+                } else {
+                    if (!newState.years[conf.imp.y]) generateYear(conf.imp.y, newState);
+                    newState.years[conf.imp.y][conf.imp.m].items.push(conf.imp.item);
+                }
+            } else if (conf.type === 'item_mod') {
+                let arr = conf.imp.m === 'LongTerm' ? newState.longTerm.items : newState.years[conf.imp.y][conf.imp.m].items;
+                let idx = arr.findIndex(i => i.id === conf.id);
+                if (idx !== -1) arr[idx] = conf.imp.item;
+            } else if (conf.type === 'item_del') {
+                let arr = conf.loc.m === 'LongTerm' ? newState.longTerm.items : newState.years[conf.loc.y][conf.loc.m].items;
+                let idx = arr.findIndex(i => i.id === conf.id);
+                if (idx !== -1) arr.splice(idx, 1);
+            } else if (conf.type === 'pig_new') {
+                if (!newState.piggyBanks) newState.piggyBanks = [];
+                newState.piggyBanks.push(conf.imp);
+            } else if (conf.type === 'pig_mod') {
+                let idx = newState.piggyBanks.findIndex(p => p.id === conf.id);
+                if (idx !== -1) newState.piggyBanks[idx] = conf.imp;
+            } else if (conf.type === 'pig_del') {
+                let idx = newState.piggyBanks.findIndex(p => p.id === conf.id);
+                if (idx !== -1) newState.piggyBanks.splice(idx, 1);
+            }
+        }
+    });
+
+    newState.tags.sort((a, b) => a.localeCompare(b));
+    state = newState;
+}
+
+// Register Service Worker for PWA / Android Install
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js')
+            .then(reg => console.log('SW registered:', reg.scope))
+            .catch(err => console.log('SW registration failed:', err));
+    });
+}
+
+// PWA Install Prompt
+let deferredPrompt;
+window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    // Show install button in header
+    let installBtn = document.createElement('button');
+    installBtn.id = 'installBtn';
+    installBtn.className = 'btn-secondary';
+    installBtn.style.cssText = 'background: var(--accent); color: white; animation: pulse 2s infinite;';
+    installBtn.innerHTML = '📲 Install App';
+    installBtn.onclick = async () => {
+        deferredPrompt.prompt();
+        const { outcome } = await deferredPrompt.userChoice;
+        if (outcome === 'accepted') {
+            installBtn.remove();
+        }
+        deferredPrompt = null;
+    };
+    // Add pulse animation
+    if (!document.getElementById('pwa-pulse-style')) {
+        let style = document.createElement('style');
+        style.id = 'pwa-pulse-style';
+        style.textContent = '@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(76,175,80,0.4); } 50% { box-shadow: 0 0 0 8px rgba(76,175,80,0); } }';
+        document.head.appendChild(style);
+    }
+    document.querySelector('header').insertBefore(installBtn, document.querySelector('header').children[1]);
+});
+
+// Hide install button after app is installed
+window.addEventListener('appinstalled', () => {
+    let btn = document.getElementById('installBtn');
+    if (btn) btn.remove();
+    deferredPrompt = null;
+});
+
+// Update theme-color meta tag when theme changes
+const origChangeTheme = changeTheme;
+changeTheme = function(th) {
+    origChangeTheme(th);
+    const themeColors = { dark: '#1e1e1e', light: '#f5f7fa', ocean: '#0f172a', sunset: '#2a1610', nature: '#f0f4f0', berry: '#2d1b2e' };
+    document.querySelector('meta[name="theme-color"]').content = themeColors[th] || '#1e1e1e';
+};
+
+init();
