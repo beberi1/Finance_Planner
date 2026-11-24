@@ -32,12 +32,20 @@
                 <button onclick="changeYear(1)">▶</button>
             </div>
 
-            <button class="btn-secondary" style="margin-left:10px;" onclick="openTagsModal()">Tags</button>
-            <button class="btn-secondary" style="margin-left:10px;" onclick="openAnalyticsPage()">📊 Analytics</button>
-            <button class="btn-secondary" style="margin-left:10px;" onclick="openHistoryModal()">📜 History</button>
-            <button class="btn-secondary" style="margin-left:10px;" onclick="openSettingsModal()">⚙️ Settings</button>
+            <!-- Undo / Redo buttons -->
+            <div style="display:flex; align-items:center; gap: 4px; margin-left: 6px;">
+                <button id="undoBtn" class="btn-secondary" onclick="performUndo()" title="Undo (Ctrl+Z)" disabled style="opacity:0.4; padding:6px 12px; font-size:0.85em;">↩️ Undo</button>
+                <button id="redoBtn" class="btn-secondary" onclick="performRedo()" title="Redo (Ctrl+Y)" disabled style="opacity:0.4; padding:6px 12px; font-size:0.85em;">↪️ Redo</button>
+            </div>
 
-            <div style="margin-left: auto; display: flex; align-items: center; gap: 15px;">
+            <button class="btn-secondary" style="margin-left:6px;" onclick="openTagsModal()">Tags</button>
+            <button class="btn-secondary" id="navSubscriptionsBtn" style="margin-left:6px; display:none;" onclick="openSubscriptionsModal()">🔄 Subscriptions</button>
+            <button class="btn-secondary" style="margin-left:6px;" onclick="openAnalyticsPage()">📊 Analytics</button>
+            <button class="btn-secondary" style="margin-left:6px;" onclick="openHistoryModal()">📜 History</button>
+            <button class="btn-secondary" style="margin-left:6px;" onclick="openSettingsModal()">⚙️ Settings</button>
+
+            <div style="margin-left: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+                <span id="uploadStatusBadge" class="upload-status-badge" title="External backup sync status" onclick="openSettingsModal()"></span>
                 <span id="save-status"></span>
                 <input type="file" id="importFile" accept=".json" style="display:none" onchange="importJSON(event)">
                 <button class="btn-secondary" onclick="document.getElementById('importFile').click()">📥 Import
@@ -47,16 +55,27 @@
         </header>
 
         <div id="dashScrollWrapper">
-                    <div id="dashTopStats" class="top-stats-container">
-            <div class="top-stats-header">
-                <div class="top-stats-title">
-                    <span style="font-size:1.3em;">📊</span>
-                    <span id="topStatsHeaderTitle">Financial Pulse</span>
+            <div id="dashTopStats" class="top-stats-container">
+                <div class="top-stats-header">
+                    <div class="top-stats-title">
+                        <span style="font-size:1.3em;">📊</span>
+                        <span id="topStatsHeaderTitle">Financial Pulse</span>
+                    </div>
                 </div>
+                <div id="topStatsCircles" class="top-stats-3circles-grid"></div>
             </div>
-            <div id="topStatsCircles" class="top-stats-3circles-grid"></div>
-        </div>
-        <div id="board" class="board-grid"></div>
+
+            <!-- Global Search on top of Month Tabs -->
+            <div id="dashGlobalSearch" class="dash-global-search-container">
+                <div class="dash-search-input-wrapper">
+                    <span class="dash-search-icon">🔍</span>
+                    <input type="text" id="globalSearchInput" placeholder="Search transactions across all months, tags, amounts..." oninput="handleGlobalSearch(this.value)" autocomplete="off">
+                    <button id="globalSearchClearBtn" class="dash-search-clear-btn" onclick="clearGlobalSearch()" style="display:none;" title="Clear search">✕</button>
+                </div>
+                <div id="globalSearchResults" class="dash-search-results" style="display:none;"></div>
+            </div>
+
+            <div id="board" class="board-grid"></div>
 
             <div id="bottomSections">
                 <div class="month-col special-box" id="longTermBox" onclick="openMonthPage('LongTerm')"></div>
@@ -89,39 +108,31 @@
                 <div>
                     <label>Sort: </label>
                     <select id="pageSort" onchange="renderPageItems()">
-                        <option value="topSpent">Most Spent & Used First</option>
-                        <option value="costDesc">Highest Cost First</option>
-                        <option value="costAsc">Lowest Cost First</option>
-                        <option value="tag">Tag Name (A to Z)</option>
-                        <option value="name">Item Name (A to Z)</option>
+                        <option value="none">Added Order</option>
+                        <option value="costDesc">Highest Cost</option>
+                        <option value="costAsc">Lowest Cost</option>
+                        <option value="tag">Group by Tag</option>
                     </select>
                 </div>
             </div>
         </div>
 
         <div id="pageSummaryBar"></div>
-        <div id="monthTagsToolbar" class="month-tags-toolbar">
-            <div style="position:relative; flex:1; min-width:240px;">
-                <input type="text" class="tag-search-input" id="monthTagSearchInput" placeholder="🔍 Search tags to quickly find or input items..." oninput="renderPageItems()" style="width:100%; margin:0; padding:10px 14px 10px 36px; border-radius:6px; font-size:0.95em;">
-                <span style="position:absolute; left:12px; top:50%; transform:translateY(-50%); opacity:0.6;">🏷️</span>
-            </div>
-            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-                <span id="monthTagCountBadge" style="font-size:0.9em; color:#aaa; font-weight:bold;"></span>
-                <button class="btn-secondary" style="padding:8px 14px; font-size:0.88em;" onclick="toggleHideEmptyTags()" id="toggleEmptyTagsBtn">👁️ Show All Tags</button>
-                <button class="btn-secondary" style="padding:8px 14px; font-size:0.88em;" onclick="openTagsModal()">➕ Manage Tags</button>
-            </div>
-        </div>
-
+        <div id="monthTagBudgetsContainer" class="month-tag-budgets-container" style="display:none;"></div>
         <div class="page-content" id="pageItemsContainer" class="view-grid"></div>
 
         <div class="page-footer" id="pageFooterElem">
-            <div id="footerResizer" class="resizer-bar"></div>
+            <div id="footerResizer" class="resizer-bar" title="Drag to resize, double-click to hide"></div>
 
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-top: 10px;">
-                <div style="font-size: 1.2em; font-weight: bold;">Add New Entry</div>
-                <button type="button" class="btn-secondary" onclick="toggleFooterAddEntry(false)" style="padding: 4px 10px; font-size: 0.82em;" title="Hide Add Entry Panel">▼ Hide Panel</button>
+            <div class="footer-title-bar">
+                <div style="font-size: 1.15em; font-weight: bold; display: flex; align-items: center; gap: 8px;">
+                    <span>Add New Entry</span>
+                </div>
+                <button type="button" class="btn-secondary footer-hide-btn" onclick="toggleFooterAddEntry(false)" title="Hide Add Entry Panel">
+                    <span>▼ Hide Panel</span>
+                </button>
             </div>
-            <div class="large-inputs" style="display:flex; gap: 10px; flex-wrap: wrap; align-items:center;">
+            <div class="large-inputs">
                 <select id="itemType" style="font-weight: bold; width: 140px;" onchange="updateTypePlaceholder()">
                     <option value="expense">➖ Expense</option>
                     <option value="income">➕ Income</option>
@@ -129,20 +140,24 @@
                 <input type="text" id="itemName" placeholder="What is it?" style="flex-grow: 1; min-width: 200px;"
                     oninput="checkAutoTag(this.value)" onkeydown="checkEnter(event)">
 
-                <div
-                    style="display:flex; align-items:center; background:var(--bg); border:1px solid var(--border); border-radius:4px; overflow:hidden;">
-                    <input type="text" class="num-input math-input" id="itemCost" placeholder="Cost"
-                        style="width:80px; border:none;" onkeydown="checkEnter(event)">
-                    <select id="itemCurrency"
-                        style="width:50px; border:none; background:transparent; font-weight:bold;">
-                        <option value="GEL">₾</option>
-                        <option value="USD">$</option>
-                    </select>
+                <div class="cost-qty-group">
+                    <div class="cost-input-wrapper">
+                        <input type="text" class="num-input math-input" id="itemCost" placeholder="Cost"
+                            onkeydown="checkEnter(event)">
+                        <select id="itemCurrency">
+                            <option value="GEL">₾</option>
+                            <option value="USD">$</option>
+                        </select>
+                    </div>
+
+                    <div class="qty-input-wrapper">
+                        <span style="color:#aaa; font-weight:bold; font-size:1.1em;">x</span>
+                        <input type="text" class="num-input" id="itemQty" placeholder="Qty" value="1"
+                            onkeydown="checkEnter(event)">
+                    </div>
                 </div>
 
-                <input type="text" class="num-input" id="itemQty" placeholder="Qty" value="1" style="width:70px;"
-                    onkeydown="checkEnter(event)">
-                <button onclick="addItem()" style="padding: 12px 30px; margin-left:auto;">Add to List (Enter)</button>
+                <button onclick="addItem()" class="add-entry-submit-btn">Add to List (Enter)</button>
             </div>
 
             <div style="display:flex; flex-direction:column; gap:5px; flex-grow:1;">
@@ -163,7 +178,10 @@
                 </div>
             </div>
         </div>
-        <button id="showFooterBtn" class="floating-corner-btn" onclick="toggleFooterAddEntry(true)" style="display:none;" title="Open Add Entry Panel">➕ Add New Entry</button>
+        <button id="showFooterBtn" class="floating-corner-btn" onclick="toggleFooterAddEntry(true)" style="display:none;" title="Open Add Entry Panel">
+            <span style="font-size: 1.15em;">➕</span>
+            <span>Add Entry</span>
+        </button>
     </div>
 
         <div id="analyticsView">
@@ -504,6 +522,47 @@
                         <input type="number" id="salaryDateSetting" style="width: 60px;" min="1" max="31">
                     </div>
                 </div>
+
+                <!-- Tag Budget Limits Setting -->
+                <div style="display:flex; flex-direction:column; gap:8px;">
+                    <label
+                        style="font-weight:bold; font-size:1.1em; border-bottom:1px solid var(--border); padding-bottom:5px;">🏷️ Tag Budget Spending Limits</label>
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:8px; margin-top:5px;">
+                        <input type="checkbox" id="enableTagBudgetsSetting" onchange="toggleTagBudgetsSetting(this.checked)">
+                        Enable Tag Budget Limits & Visual Warning Bars
+                    </label>
+                    <div id="tagBudgetsConfigContainer" style="display:none; flex-direction:column; gap:8px; margin-top:5px; background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:12px;">
+                        <div style="font-size:0.85em; color:#aaa;">Set monthly spending limits (₾) for tags:</div>
+                        <div id="tagBudgetsInputsList" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(180px, 1fr)); gap:10px;"></div>
+                    </div>
+                </div>
+
+                <!-- Subscriptions Engine Setting -->
+                <div style="display:flex; flex-direction:column; gap:8px;">
+                    <label
+                        style="font-weight:bold; font-size:1.1em; border-bottom:1px solid var(--border); padding-bottom:5px;">🔄 Subscriptions Engine</label>
+                    <label style="cursor:pointer; display:flex; align-items:center; gap:8px; margin-top:5px;">
+                        <input type="checkbox" id="enableSubscriptionsSetting" onchange="toggleSubscriptionsSetting(this.checked)">
+                        Enable Subscriptions & Recurring Bills
+                    </label>
+                    <span style="font-size:0.85em; color:#aaa; line-height:1.4;">When enabled, adds a "Subscriptions" button to the top navigation bar to manage recurring payments, billing days, and multi-month durations.</span>
+                </div>
+
+                <!-- External Backup / Uploaded Checkbox -->
+                <div style="display:flex; flex-direction:column; gap:8px;">
+                    <label
+                        style="font-weight:bold; font-size:1.1em; border-bottom:1px solid var(--border); padding-bottom:5px;">☁️ External Backup / Upload Status</label>
+                    <div style="background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:12px; display:flex; flex-direction:column; gap:8px;">
+                        <label style="cursor:pointer; display:flex; align-items:center; gap:10px; font-size:1em; font-weight:600;">
+                            <input type="checkbox" id="dataUploadedSetting" onchange="setDataUploaded(this.checked)" style="transform:scale(1.25); cursor:pointer;">
+                            <span>Uploaded (Data Synced to Backup)</span>
+                        </label>
+                        <div id="dataUploadedStatusText" style="font-size:0.85em; color:#aaa; line-height:1.4;"></div>
+                        <div style="display:flex; gap:8px; margin-top:4px; flex-wrap:wrap;">
+                            <button type="button" class="btn-secondary" style="font-size:0.82em; padding:5px 12px;" onclick="exportJSON(); setDataUploaded(true);">📤 Export & Mark Uploaded</button>
+                        </div>
+                    </div>
+                </div>
                 <button onclick="saveSettings()" style="padding: 12px; margin-top:10px;">💾 Save Settings</button>
                 <div
                     style="display:flex; flex-direction:column; gap:8px; border-top: 1px dashed #f44336; margin-top: 5px; padding-top: 15px;">
@@ -609,6 +668,81 @@
 
             <div id="loansTabContent" style="flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:16px;"></div>
             <div id="ledgerTabContent" style="flex:1; overflow-y:auto; display:none; flex-direction:column; gap:16px;"></div>
+        </div>
+    </div>
+
+    <!-- SUBSCRIPTIONS MODAL -->
+    <div class="modal-overlay" id="subscriptionsModal" style="display:none; z-index: 250;" onclick="if(event.target===this) this.style.display='none'">
+        <div class="modal" style="min-width: 520px; max-width: 700px; max-height: 85vh; display:flex; flex-direction:column;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; border-bottom:1px solid var(--border); padding-bottom:10px;">
+                <div style="font-size:1.25em; font-weight:bold; display:flex; align-items:center; gap:8px;">
+                    <span>🔄 Subscriptions & Recurring Bills</span>
+                </div>
+                <button class="btn-danger" onclick="document.getElementById('subscriptionsModal').style.display='none'">X</button>
+            </div>
+
+            <!-- Form to create a new subscription -->
+            <div class="sub-form-card" style="background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:16px; flex-shrink:0;">
+                <div style="font-weight:bold; font-size:1em; margin-bottom:10px; color:var(--accent);">➕ Add New Subscription</div>
+                <div class="sub-form-row" style="display:grid; grid-template-columns: 2fr 1fr 1fr; gap:10px; margin-bottom:10px;">
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Subscription Name:</label>
+                        <input type="text" id="subNameInput" placeholder="e.g. Netflix, Gym, Internet..." style="width:100%;">
+                    </div>
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Amount / Cost:</label>
+                        <input type="text" class="num-input math-input" id="subCostInput" placeholder="Cost" style="width:100%;">
+                    </div>
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Currency:</label>
+                        <select id="subCurrencyInput" style="width:100%;">
+                            <option value="GEL">₾ GEL</option>
+                            <option value="USD">$ USD</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="sub-form-row" style="display:grid; grid-template-columns: 1fr 1.2fr 1.2fr 1.3fr; gap:10px; margin-bottom:12px;">
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Billing Day:</label>
+                        <input type="number" id="subDayInput" min="1" max="31" value="1" placeholder="Day (1-31)" style="width:100%;">
+                    </div>
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Start Month:</label>
+                        <select id="subStartMonthInput" style="width:100%;"></select>
+                    </div>
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Start Year:</label>
+                        <input type="number" id="subStartYearInput" style="width:100%;">
+                    </div>
+                    <div>
+                        <label style="font-size:0.8em; color:#aaa;">Duration (Months):</label>
+                        <select id="subDurationInput" style="width:100%;">
+                            <option value="12">12 Months (1 Year)</option>
+                            <option value="6">6 Months</option>
+                            <option value="3">3 Months</option>
+                            <option value="24">24 Months (2 Years)</option>
+                            <option value="36">36 Months (3 Years)</option>
+                            <option value="-1">Ongoing / Indefinite</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <div style="display:flex; align-items:center; gap:10px;">
+                        <label style="font-size:0.8em; color:#aaa;">Category / Tag:</label>
+                        <select id="subTagInput" style="min-width:130px;"></select>
+                    </div>
+                    <button class="btn-secondary" style="background:var(--accent); color:white; font-weight:bold; padding:8px 18px;" onclick="createSubscription()">+ Create & Sync Subscription</button>
+                </div>
+            </div>
+
+            <!-- List of active subscriptions -->
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-shrink:0;">
+                <span style="font-weight:bold; font-size:1em;">Active Subscriptions (<span id="subCountBadge">0</span>)</span>
+                <button class="btn-secondary" style="font-size:0.82em; padding:4px 10px;" onclick="syncAllSubscriptionsToMonths()">🔄 Re-sync All to Months</button>
+            </div>
+            <div id="subscriptionsListContainer" style="flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:8px;"></div>
         </div>
     </div>
 

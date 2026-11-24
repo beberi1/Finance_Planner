@@ -1,10 +1,31 @@
 const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const presetColors = ["#f44336", "#e91e63", "#9c27b0", "#673ab7", "#3f51b5", "#2196f3", "#03a9f4", "#00bcd4", "#009688", "#4caf50", "#8bc34a", "#cddc39", "#ffeb3b", "#ffc107", "#ff9800", "#ff5722", "#795548", "#9e9e9e", "#607d8b", "#ffffff"];
 
-let state = { theme: 'dark', tags: ["Essentials", "Hardware", "Leisure", "Savings"], years: {}, longTerm: { items: [] }, piggyBanks: [], loans: [], vaultLedger: [], notes: "", history: [], settings: {} };
+let state = { theme: 'dark', tags: ["Essentials", "Hardware", "Leisure", "Savings"], years: {}, longTerm: { items: [] }, piggyBanks: [], loans: [], vaultLedger: [], notes: "", history: [], settings: {}, subscriptions: [], dataUploaded: false };
+
+// --- UNDO / REDO STATE STACK ---
+let undoStack = [];
+let redoStack = [];
+const MAX_UNDO_STACK = 50;
+let isUndoRedoActive = false;
+
+function showToast(msg) {
+    let toast = document.getElementById('appToast');
+    if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'appToast';
+        toast.className = 'app-toast';
+        document.body.appendChild(toast);
+    }
+    toast.innerText = msg;
+    toast.classList.add('show');
+    if (window._toastTimeout) clearTimeout(window._toastTimeout);
+    window._toastTimeout = setTimeout(() => {
+        toast.classList.remove('show');
+    }, 2200);
+}
 
 let pendingImportData = null;
-let hideEmptyMonthTags = false;
 let activeLoansLedgerTab = 'loans';
 
 
@@ -111,6 +132,11 @@ let startY, startHeight;
 function initResizer() {
     const resizer = document.getElementById('footerResizer');
     const footer = document.getElementById('pageFooterElem');
+    if (!resizer || !footer) return;
+
+    resizer.addEventListener('dblclick', () => {
+        toggleFooterAddEntry(false);
+    });
 
     resizer.addEventListener('mousedown', (e) => {
         isResizingFooter = true;
@@ -180,8 +206,39 @@ document.addEventListener('keydown', function (event) {
         exportJSON();
         return;
     }
+
+    // Undo / Redo keyboard shortcuts (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, Cmd+Z, Cmd+Y)
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        let isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
+        
+        if (event.key === 'z' || event.key === 'Z') {
+            if (event.shiftKey) {
+                // Ctrl+Shift+Z => Redo
+                if (!isInput) {
+                    event.preventDefault();
+                    performRedo();
+                    return;
+                }
+            } else {
+                // Ctrl+Z => Undo
+                if (!isInput) {
+                    event.preventDefault();
+                    performUndo();
+                    return;
+                }
+            }
+        } else if (event.key === 'y' || event.key === 'Y') {
+            // Ctrl+Y => Redo
+            if (!isInput) {
+                event.preventDefault();
+                performRedo();
+                return;
+            }
+        }
+    }
+
     if (event.key === "Escape") {
-        let modals = ['tagsModal', 'settingsModal', 'mergeModal', 'historyModal', 'spendModal', 'depositModal'];
+        let modals = ['tagsModal', 'settingsModal', 'mergeModal', 'historyModal', 'spendModal', 'depositModal', 'subscriptionsModal', 'loanModal', 'loansLedgerModal'];
         modals.forEach(m => {
             let el = document.getElementById(m);
             if (el && el.style.display === 'flex') el.style.display = 'none';
@@ -204,6 +261,11 @@ function init() {
     if (state.settings.boardLayout === undefined) state.settings.boardLayout = 'grid';
     if (state.settings.pageLayout === undefined) state.settings.pageLayout = 'view-grid';
     if (state.settings.gridScroll === undefined) state.settings.gridScroll = false;
+    if (state.settings.enableTagBudgets === undefined) state.settings.enableTagBudgets = false;
+    if (!state.settings.tagBudgets) state.settings.tagBudgets = {};
+    if (state.settings.enableSubscriptions === undefined) state.settings.enableSubscriptions = false;
+    if (!state.subscriptions) state.subscriptions = [];
+    if (state.dataUploaded === undefined) state.dataUploaded = false;
 
     if (!state.history) state.history = [];
     if (!state.loans) state.loans = [];
@@ -246,6 +308,10 @@ function initUI() {
     updateTagSelects();
     renderBoard();
     renderExtras();
+    updateUndoRedoUI();
+    updateUploadStatusBadge();
+    updateSubscriptionsUI();
+    if (state.settings.enableTagBudgets && activeMonth) renderMonthTagBudgets();
 }
 
 function generateYear(year, targetState = state) {
@@ -273,6 +339,27 @@ function openSettingsModal() {
     document.getElementById('pageLayoutSetting').value = state.settings.pageLayout;
     document.getElementById('gridScrollSetting').checked = state.settings.gridScroll;
 
+    // Tag Budget Limits setting
+    let tagBudgetsCheck = document.getElementById('enableTagBudgetsSetting');
+    if (tagBudgetsCheck) {
+        tagBudgetsCheck.checked = !!state.settings.enableTagBudgets;
+        toggleTagBudgetsSetting(!!state.settings.enableTagBudgets);
+    }
+    renderTagBudgetsConfigInputs();
+
+    // Subscriptions setting
+    let subsCheck = document.getElementById('enableSubscriptionsSetting');
+    if (subsCheck) {
+        subsCheck.checked = !!state.settings.enableSubscriptions;
+    }
+
+    // Uploaded Checkbox setting
+    let upCheck = document.getElementById('dataUploadedSetting');
+    if (upCheck) {
+        upCheck.checked = !!state.dataUploaded;
+    }
+    updateUploadStatusText();
+
     document.getElementById('settingsModal').style.display = 'flex';
 }
 
@@ -290,9 +377,42 @@ function saveSettings() {
         state.years[currentYear].yearlySalary = parsedSalary;
     }
 
+    // Save Tag Budget limits
+    let tagBudgetsCheck = document.getElementById('enableTagBudgetsSetting');
+    if (tagBudgetsCheck) {
+        state.settings.enableTagBudgets = tagBudgetsCheck.checked;
+    }
+    if (!state.settings.tagBudgets) state.settings.tagBudgets = {};
+    document.querySelectorAll('.tag-budget-config-input').forEach(inp => {
+        let tag = inp.dataset.tag;
+        let val = parseFloat(inp.value);
+        if (!isNaN(val) && val > 0) {
+            state.settings.tagBudgets[tag] = val;
+        } else {
+            delete state.settings.tagBudgets[tag];
+        }
+    });
+
+    // Save Subscriptions toggle
+    let subsCheck = document.getElementById('enableSubscriptionsSetting');
+    if (subsCheck) {
+        state.settings.enableSubscriptions = subsCheck.checked;
+        updateSubscriptionsUI();
+    }
+
+    // Save Uploaded checkbox
+    let upCheck = document.getElementById('dataUploadedSetting');
+    if (upCheck) {
+        state.dataUploaded = upCheck.checked;
+        updateUploadStatusBadge();
+    }
+
     document.getElementById('settingsModal').style.display = 'none';
 
-    if (activeMonth) renderPageItems();
+    if (activeMonth) {
+        renderPageItems();
+        if (state.settings.enableTagBudgets) renderMonthTagBudgets();
+    }
     renderBoard(); renderExtras(); autoSave();
 }
 
@@ -762,6 +882,7 @@ function spendFromPiggy(id) {
 function confirmPiggySpend() {
     let b = state.piggyBanks.find(p => p.id === currentSpendPiggyId);
     if (!b) return;
+    recordState('Spend from Piggy');
 
     let itemName = document.getElementById('spendModalItemName').value.trim();
     let cost = parseFloat(document.getElementById('spendModalCost').value);
@@ -904,6 +1025,7 @@ function confirmPiggyDeposit() {
     let piggyId = document.getElementById('depositModalPiggySelect').value;
     let b = state.piggyBanks.find(p => p.id === piggyId);
     if (!b) { alert("Please select a piggy bank."); return; }
+    recordState('Deposit to Piggy');
 
     let targetMonth = document.getElementById('depositModalMonth').value;
     if (!targetMonth) { alert("Please select a source month."); return; }
@@ -971,6 +1093,7 @@ function piggyDrop(ev, targetId) { ev.preventDefault(); if (draggedPiggyId === t
 function addPiggy() {
     let n = document.getElementById('newPiggyName').value.trim();
     if (n) {
+        recordState('Add Piggy');
         let newId = Date.now().toString();
         let pPlan = parseFloat(document.getElementById('newPiggyPlan')?.value) || null;
         let pMonths = parseInt(document.getElementById('newPiggyMonths')?.value) || null;
@@ -1009,6 +1132,7 @@ function calcPiggyGoalEdit(id) {
 function savePiggy(id) {
     let b = state.piggyBanks.find(p => p.id === id);
     if (!b) return;
+    recordState('Save Piggy');
     b.name = document.getElementById(`piggyName-${id}`).value;
     let pv = document.getElementById(`piggyPlan-${id}`).value;
     let mv = document.getElementById(`piggyMonths-${id}`).value;
@@ -1025,6 +1149,7 @@ function updatePiggy(id, mult) {
     let amt = parseFloat(document.getElementById(`piggyVal-${id}`).value) || 0;
     let b = state.piggyBanks.find(p => p.id === id);
     if (b && amt > 0) {
+        recordState('Update Piggy');
         b.balance = fmt(b.balance + (amt * mult));
         logHistory(id, b.name, 'ADJUST', `${mult > 0 ? 'Added' : 'Removed'} ${amt}₾`);
         renderExtras(); autoSave();
@@ -1064,6 +1189,7 @@ function updateLoanPreview() {
 }
 
 function confirmCreateLoan() {
+    recordState('Create Loan');
     let name = document.getElementById('loanNameInput').value.trim();
     let amt = parseFloat(document.getElementById('loanAmountInput').value);
     let month = document.getElementById('loanMonthSelect').value;
@@ -1235,6 +1361,7 @@ function renderLoansList() {
 function markLoanPaid(id, isPaid) {
     let loan = (state.loans || []).find(l => l.id === id);
     if (!loan) return;
+    recordState('Toggle Loan Paid');
     loan.isPaidOut = isPaid;
     loan.paidDate = isPaid ? Date.now() : null;
     logHistory(loan.id, loan.name, 'LOAN', isPaid ? `Marked loan as Paid Out (${loan.amount}₾)` : `Reactivated loan (${loan.amount}₾)`);
@@ -1246,6 +1373,7 @@ function deleteLoan(id) {
     let loan = (state.loans || []).find(l => l.id === id);
     if (!loan) return;
     if (confirm(`Delete loan "${loan.name}"?`)) {
+        recordState('Delete Loan');
         logHistory(loan.id, loan.name, 'DELETE', `Deleted loan of ${loan.amount}₾`);
         state.loans = state.loans.filter(l => l.id !== id);
         renderLoansList();
@@ -1381,6 +1509,7 @@ function deleteVaultLedgerRecord(id) {
 
 function deletePiggy(id) {
     if (confirm("Delete this Piggy Bank?")) {
+        recordState('Delete Piggy');
         let b = state.piggyBanks.find(p => p.id === id);
         logHistory(id, b.name, 'DELETE', `Deleted Piggy Bank`);
         state.piggyBanks = state.piggyBanks.filter(p => p.id !== id);
@@ -1402,14 +1531,25 @@ function renderNewEntryTags() {
 function toggleNewEntryTag(t) { if (newEntryTags.includes(t)) newEntryTags = newEntryTags.filter(x => x !== t); else newEntryTags.push(t); renderNewEntryTags(); }
 
 function getActiveItemsArray() { return activeMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][activeMonth].items; }
+
 let footerAddEntryHidden = false;
 
 function toggleFooterAddEntry(show) {
     footerAddEntryHidden = !show;
     let footer = document.getElementById('pageFooterElem');
     let btn = document.getElementById('showFooterBtn');
-    if (footer) footer.style.display = show ? 'block' : 'none';
-    if (btn) btn.style.display = show ? 'none' : 'flex';
+    if (footer) {
+        footer.style.display = show ? 'flex' : 'none';
+    }
+    if (btn) {
+        btn.style.display = show ? 'none' : 'flex';
+    }
+    if (show) {
+        setTimeout(() => {
+            let nameInput = document.getElementById('itemName');
+            if (nameInput) nameInput.focus();
+        }, 50);
+    }
 }
 
 function openMonthPage(month) {
@@ -1424,15 +1564,17 @@ function openMonthPage(month) {
         document.getElementById('salaryOverrideContainer').style.display = 'block';
         document.getElementById('pageSalary').value = state.years[currentYear][month].salary || '';
     }
+
     let footer = document.getElementById('pageFooterElem');
     let btn = document.getElementById('showFooterBtn');
     if (footerAddEntryHidden) {
         if (footer) footer.style.display = 'none';
         if (btn) btn.style.display = 'flex';
     } else {
-        if (footer) footer.style.display = 'block';
+        if (footer) footer.style.display = 'flex';
         if (btn) btn.style.display = 'none';
     }
+
     renderPageItems();
 }
 
@@ -1444,15 +1586,16 @@ function closeMonthPage() {
     if (btn) btn.style.display = 'none';
     renderBoard();
     renderExtras();
-    renderTopStats();
+    if (typeof renderTopStats === 'function') renderTopStats();
 }
-function setMonthSalary(val) { if (activeMonth !== 'LongTerm') { state.years[currentYear][activeMonth].salary = val === "" ? null : parseFloat(val); renderPageItems(); autoSave(); } }
+function setMonthSalary(val) { if (activeMonth !== 'LongTerm') { recordState('Change Salary'); state.years[currentYear][activeMonth].salary = val === "" ? null : parseFloat(val); renderPageItems(); autoSave(); } }
 
 function checkAutoTag(val) { if (!val) return; let firstWord = val.trim().split(' ')[0].toLowerCase(); let match = state.tags.find(t => t.toLowerCase() === firstWord); if (match && !newEntryTags.includes(match)) { newEntryTags.push(match); renderNewEntryTags(); } }
 
 function addItem() {
     let nameInput = document.getElementById('itemName'); let costInput = document.getElementById('itemCost'); let qtyInput = document.getElementById('itemQty'); let typeInput = document.getElementById('itemType').value; let currInput = document.getElementById('itemCurrency').value;
     if (!nameInput.value) return;
+    recordState('Add Item');
     let item = { id: Date.now().toString(), name: nameInput.value, cost: parseCostExpression(costInput.value), qty: parseFloat(qtyInput.value) || 1, tags: [...newEntryTags], color: selectedColor, done: false, isEditing: false, isIncome: typeInput === 'income', currency: currInput, subItems: [] };
     getActiveItemsArray().push(item);
 
@@ -1491,6 +1634,7 @@ function addSubItem(itemId) {
     let c = parseCostExpression(cStr);
 
     if (n) {
+        recordState('Add Sub-Item');
         item.subItems.push({ name: n, cost: c });
         item.cost = fmt(item.subItems.reduce((acc, s) => acc + s.cost, 0));
 
@@ -1505,6 +1649,7 @@ function deleteSubItem(itemId, subIdx) {
     let item = getActiveItemsArray().find(i => i.id === itemId);
     if (!item || !item.subItems) return;
 
+    recordState('Delete Sub-Item');
     let removed = item.subItems.splice(subIdx, 1)[0];
     item.cost = item.subItems.length > 0 ? item.subItems.reduce((acc, s) => acc + s.cost, 0) : 0;
 
@@ -1526,6 +1671,7 @@ function adjustEditCost(id, mult) {
 
     let cost = parseCostExpression(costInput.value); let adj = parseCostExpression(adjInput.value);
     if (adj > 0) {
+        recordState('Adjust Cost');
         let newCost = fmt(cost + (adj * mult));
         costInput.value = newCost;
 
@@ -1538,358 +1684,195 @@ function adjustEditCost(id, mult) {
 }
 
 
-function toggleHideEmptyTags() {
-    hideEmptyMonthTags = !hideEmptyMonthTags;
-    let btn = document.getElementById('toggleEmptyTagsBtn');
-    if (btn) btn.innerText = hideEmptyMonthTags ? '👁️ Show All Tags' : '👁️ Hide Empty Tags';
-    renderPageItems();
-}
-
-function addQuickItemToTag(tagName) {
-    let nameEl = document.getElementById(`quickItemName-${tagName}`);
-    let costEl = document.getElementById(`quickItemCost-${tagName}`);
-    let currEl = document.getElementById(`quickItemCurr-${tagName}`);
-    let typeEl = document.getElementById(`quickItemType-${tagName}`);
-
-    if (!nameEl || !nameEl.value.trim()) {
-        if (nameEl) nameEl.focus();
-        return;
-    }
-
-    let name = nameEl.value.trim();
-    let cost = parseCostExpression(costEl ? costEl.value : '0');
-    let curr = currEl ? currEl.value : 'GEL';
-    let isInc = typeEl ? (typeEl.value === 'income') : false;
-
-    let item = {
-        id: Date.now().toString() + Math.random().toString(36).substr(2, 4),
-        name: name,
-        cost: cost,
-        qty: 1,
-        tags: tagName === 'Untagged' ? [] : [tagName],
-        color: selectedColor,
-        done: false,
-        isEditing: false,
-        isIncome: isInc,
-        currency: curr,
-        subItems: []
-    };
-
-    getActiveItemsArray().push(item);
-    logHistory(item.id, item.name, 'ADD', `Added under tag [${tagName}]: ${item.cost} ${item.currency}`);
-
-    nameEl.value = '';
-    if (costEl) costEl.value = '';
-    renderPageItems();
-    autoSave();
-}
-
 function renderPageItems() {
-    if (!activeMonth) return;
-    let arr = getActiveItemsArray();
-    let items = [...arr];
+            if (!activeMonth) return;
+            let arr = getActiveItemsArray(); let items = [...arr]; let sortType = document.getElementById('pageSort').value;
+            if (sortType === 'costDesc') items.sort((a, b) => toGEL(b.cost * b.qty, b.currency) - toGEL(a.cost * a.qty, a.currency));
+            if (sortType === 'costAsc') items.sort((a, b) => toGEL(a.cost * a.qty, a.currency) - toGEL(b.cost * b.qty, b.currency));
+            if (sortType === 'tag') items.sort((a, b) => { let tA = a.tags[0] || ''; let tB = b.tags[0] || ''; return tA.localeCompare(tB); });
 
-    let layoutClass = state.settings.pageLayout || 'view-grid';
-    let container = document.getElementById('pageItemsContainer');
-    container.className = 'page-content ' + layoutClass;
+            let incomes = items.filter(i => i.isIncome); let expenses = items.filter(i => !i.isIncome);
+            let plannedIncome = fmt(incomes.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+            let actualIncome = fmt(incomes.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+            let plannedSpent = fmt(expenses.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+            let actualSpent = fmt(expenses.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
 
-    let sortType = document.getElementById('pageSort') ? document.getElementById('pageSort').value : 'topSpent';
+            if (activeMonth === 'LongTerm') {
+                document.getElementById('pageSummaryBar').innerHTML = `<span>Total Planned Costs: <strong>${plannedSpent}₾</strong> ${plannedIncome > 0 ? `(+${plannedIncome}₾ Inc)` : ''}</span><span>Finished (Paid): <strong class="pos">${actualSpent}₾</strong></span>`;
+            } else {
+                let sal = state.years[currentYear][activeMonth].salary !== null ? state.years[currentYear][activeMonth].salary : state.years[currentYear].yearlySalary;
+                let plannedRem = fmt(sal + plannedIncome - plannedSpent); let actualRem = fmt(sal + actualIncome - actualSpent);
+                let str = plannedIncome > 0 ? `Budget: ${sal} + ${plannedIncome} - ${plannedSpent} = ` : `Planned: ${sal} - ${plannedSpent} = `;
+                document.getElementById('pageSummaryBar').innerHTML = `<span>${str} <strong class="${plannedRem >= 0 ? 'pos' : 'neg'}">${plannedRem}₾</strong></span><span>Real Remaining: <strong class="${actualRem >= 0 ? 'pos' : 'neg'}">${actualRem}₾</strong></span>`;
+            }
 
-    let incomes = items.filter(i => i.isIncome);
-    let expenses = items.filter(i => !i.isIncome);
-    let plannedIncome = fmt(incomes.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
-    let actualIncome = fmt(incomes.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
-    let plannedSpent = fmt(expenses.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
-    let actualSpent = fmt(expenses.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+            const renderCard = (item) => {
+                if (item.isEditing) {
+                    let quickColorsHtml = presetColors.map(c => `
+                <div class="color-swatch ${item.color === c ? 'selected' : ''}" 
+                     style="background:${c}; width: 22px; height: 22px; border:1px solid #555; cursor:pointer;" 
+                     onclick="document.getElementById('editColor-${item.id}').value='${c}'; this.parentElement.querySelectorAll('.color-swatch').forEach(e=>e.classList.remove('selected')); this.classList.add('selected');">
+                </div>
+            `).join('');
 
-    if (activeMonth === 'LongTerm') {
-        document.getElementById('pageSummaryBar').innerHTML = `<span>Total Planned Costs: <strong>${plannedSpent}₾</strong> ${plannedIncome > 0 ? `(+${plannedIncome}₾ Inc)` : ''}</span><span>Finished (Paid): <strong class="pos">${actualSpent}₾</strong></span>`;
-    } else {
-        let sal = state.years[currentYear][activeMonth].salary !== null ? state.years[currentYear][activeMonth].salary : state.years[currentYear].yearlySalary;
-        let plannedRem = fmt(sal + plannedIncome - plannedSpent);
-        let actualRem = fmt(sal + actualIncome - actualSpent);
-        let str = plannedIncome > 0 ? `Budget: ${sal} + ${plannedIncome} - ${plannedSpent} = ` : `Planned: ${sal} - ${plannedSpent} = `;
-        document.getElementById('pageSummaryBar').innerHTML = `<span>${str} <strong class="${plannedRem >= 0 ? 'pos' : 'neg'}">${plannedRem}₾</strong></span><span>Real Remaining: <strong class="${actualRem >= 0 ? 'pos' : 'neg'}">${actualRem}₾</strong></span>`;
-    }
+                    let itemHistHtml = (state.history || []).filter(h => h.itemId === item.id).map(h => `
+                <div class="hist-entry" style="padding:4px 0;">
+                    <span>[${h.action}] ${h.msg}</span>
+                    <span class="hist-time" style="font-size:0.8em;">${new Date(h.time).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                </div>
+            `).join('');
+                    if (!itemHistHtml) itemHistHtml = `<div style="color:#aaa; font-size:0.85em;">No history yet.</div>`;
 
-    const renderCard = (item) => {
-        if (item.isEditing) {
-            let quickColorsHtml = presetColors.map(c => `
-        <div class="color-swatch ${item.color === c ? 'selected' : ''}" 
-             style="background:${c}; width: 22px; height: 22px; border:1px solid #555; cursor:pointer;" 
-             onclick="document.getElementById('editColor-${item.id}').value='${c}'; this.parentElement.querySelectorAll('.color-swatch').forEach(e=>e.classList.remove('selected')); this.classList.add('selected');">
-        </div>
-    `).join('');
+                    let hasSubItems = item.subItems && item.subItems.length > 0;
 
-            let itemHistHtml = (state.history || []).filter(h => h.itemId === item.id).map(h => `
-        <div class="hist-entry" style="padding:4px 0;">
-            <span>[${h.action}] ${h.msg}</span>
-            <span class="hist-time" style="font-size:0.8em;">${new Date(h.time).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
-        </div>
-    `).join('');
-            if (!itemHistHtml) itemHistHtml = `<div style="color:#aaa; font-size:0.85em;">No history yet.</div>`;
-
-            let hasSubItems = item.subItems && item.subItems.length > 0;
-
-            return `
-    <div class="page-item-card" style="border-left-color: ${item.color}; display:flex; flex-direction:column; gap:12px; cursor:default;" 
-         onclick="event.stopPropagation();"
-         onkeydown="if(event.key==='Enter' && event.target.tagName !== 'BUTTON' && !event.target.id.includes('subName') && !event.target.id.includes('subCost')) { saveEditItem('${item.id}'); event.preventDefault(); }">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 5px;">
-            <select id="editType-${item.id}" style="font-weight:bold; width: 120px;">
-                <option value="expense" ${!item.isIncome ? 'selected' : ''}>➖ Expense</option>
-                <option value="income" ${item.isIncome ? 'selected' : ''}>➕ Income</option>
-            </select>
-            <div style="display:flex; gap: 8px; margin-left: auto;">
-                <button onclick="saveEditItem('${item.id}')" style="padding: 10px 18px; font-size: 1.1em; border-radius: 6px;">💾 Save</button>
-                <button class="btn-secondary" onclick="toggleEditItem('${item.id}')" style="padding: 10px 18px; font-size: 1.1em; border-radius: 6px;">X</button>
-            </div>
-        </div>
-        <input type="text" id="editName-${item.id}" value="${item.name}" style="width:100%; font-size: 1.1em; padding: 10px;" placeholder="Name">
-        <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <div style="display:flex; align-items:center; background:var(--bg); border:1px solid var(--border); border-radius:4px; overflow:hidden; flex:1; min-width: 120px;">
-                <input type="text" class="num-input" id="editCost-${item.id}" value="${item.cost}" style="width:100%; border:none; min-width:50px; padding: 10px; ${hasSubItems ? 'opacity:0.5;' : ''}" ${hasSubItems ? 'readonly title="Cost is determined by sub-items"' : ''} placeholder="Cost">
-                <select id="editCurrency-${item.id}" style="width:55px; border:none; background:transparent; font-weight:bold;">
-                    <option value="GEL" ${item.currency === 'GEL' ? 'selected' : ''}>₾</option>
-                    <option value="USD" ${item.currency === 'USD' ? 'selected' : ''}>$</option>
-                </select>
-            </div>
-            <span style="font-weight:bold; color:#aaa; font-size: 1.2em;">x</span>
-            <input type="text" class="num-input" id="editQty-${item.id}" value="${item.qty}" style="width:60px; padding: 10px;" placeholder="Qty">
-        </div>
-        
-        ${!hasSubItems ? `
-        <div class="adj-container" style="width: 100%;">
-            <button class="adj-btn btn-danger" onclick="adjustEditCost('${item.id}', -1)" style="padding: 10px 15px;">-</button>
-            <input type="text" class="num-input adj-input" id="adjustCost-${item.id}" placeholder="Quick Adjust Amount (±)" style="padding: 10px;" onkeydown="if(event.key==='Enter') { adjustEditCost('${item.id}', 1); event.stopPropagation(); event.preventDefault(); }">
-            <button class="adj-btn btn-secondary" style="background:var(--accent); padding: 10px 15px;" onclick="adjustEditCost('${item.id}', 1)">+</button>
-        </div>` : ''}
-        
-        <div style="margin-top:10px; border-top:1px dashed var(--border); padding-top:10px;">
-            <div style="font-size:0.9em; font-weight:bold; color:var(--accent); margin-bottom:8px;">Sub-Tasks / Split Costs:</div>
-            <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
-                ${(item.subItems || []).map((sub, sIdx) => `
-                    <div style="display:flex; justify-content:space-between; background:var(--bg); padding:6px 8px; border-radius:4px; border:1px solid var(--border); gap:10px; align-items:center;">
-                        <input type="text" id="editSubName-${item.id}-${sIdx}" value="${sub.name}" oninput="syncSubItems('${item.id}')" style="flex:1; padding:6px; min-width:100px;">
-                        <div style="display:flex; gap:10px; align-items:center;">
-                            <input type="text" class="math-input" id="editSubCost-${item.id}-${sIdx}" value="${sub.cost}" oninput="syncSubItems('${item.id}')" onblur="this.value=parseCostExpression(this.value); syncSubItems('${item.id}');" title="Cost or math formula" style="width:80px; padding:6px; text-align:right;">
-                            <button class="btn-danger" style="padding:6px 10px; font-size:0.9em; font-weight:bold;" onclick="deleteSubItem('${item.id}', ${sIdx})">X</button>
+                    return `
+            <div class="page-item-card" id="page-item-${item.id}" style="border-left-color: ${item.color}; display:flex; flex-direction:column; gap:12px; cursor:default;" 
+                 onclick="event.stopPropagation();"
+                 onkeydown="if(event.key==='Enter' && event.target.tagName !== 'BUTTON' && !event.target.id.includes('subName') && !event.target.id.includes('subCost')) { saveEditItem('${item.id}'); event.preventDefault(); }">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 5px;">
+                    <select id="editType-${item.id}" style="font-weight:bold; width: 120px;">
+                        <option value="expense" ${!item.isIncome ? 'selected' : ''}>➖ Expense</option>
+                        <option value="income" ${item.isIncome ? 'selected' : ''}>➕ Income</option>
+                    </select>
+                    <div style="display:flex; gap: 8px; margin-left: auto;">
+                        <button onclick="saveEditItem('${item.id}')" style="padding: 10px 18px; font-size: 1.1em; border-radius: 6px;">💾 Save</button>
+                        <button class="btn-secondary" onclick="toggleEditItem('${item.id}')" style="padding: 10px 18px; font-size: 1.1em; border-radius: 6px;">X</button>
+                    </div>
+                </div>
+                <input type="text" id="editName-${item.id}" value="${item.name}" style="width:100%; font-size: 1.1em; padding: 10px;" placeholder="Name">
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <div style="display:flex; align-items:center; background:var(--bg); border:1px solid var(--border); border-radius:4px; overflow:hidden; flex:1; min-width: 120px;">
+                        <input type="text" class="num-input" id="editCost-${item.id}" value="${item.cost}" style="width:100%; border:none; min-width:50px; padding: 10px; ${hasSubItems ? 'opacity:0.5;' : ''}" ${hasSubItems ? 'readonly title="Cost is determined by sub-items"' : ''} placeholder="Cost">
+                        <select id="editCurrency-${item.id}" style="width:55px; border:none; background:transparent; font-weight:bold;">
+                            <option value="GEL" ${item.currency === 'GEL' ? 'selected' : ''}>₾</option>
+                            <option value="USD" ${item.currency === 'USD' ? 'selected' : ''}>$</option>
+                        </select>
+                    </div>
+                    <span style="font-weight:bold; color:#aaa; font-size: 1.2em;">x</span>
+                    <input type="text" class="num-input" id="editQty-${item.id}" value="${item.qty}" style="width:60px; padding: 10px;" placeholder="Qty">
+                </div>
+                
+                ${!hasSubItems ? `
+                <div class="adj-container" style="width: 100%;">
+                    <button class="adj-btn btn-danger" onclick="adjustEditCost('${item.id}', -1)" style="padding: 10px 15px;">-</button>
+                    <input type="text" class="num-input adj-input" id="adjustCost-${item.id}" placeholder="Quick Adjust Amount (±)" style="padding: 10px;" onkeydown="if(event.key==='Enter') { adjustEditCost('${item.id}', 1); event.stopPropagation(); event.preventDefault(); }">
+                    <button class="adj-btn btn-secondary" style="background:var(--accent); padding: 10px 15px;" onclick="adjustEditCost('${item.id}', 1)">+</button>
+                </div>` : ''}
+                
+                <div style="margin-top:10px; border-top:1px dashed var(--border); padding-top:10px;">
+                    <div style="font-size:0.9em; font-weight:bold; color:var(--accent); margin-bottom:8px;">Sub-Tasks / Split Costs:</div>
+                    <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px;">
+                        ${(item.subItems || []).map((sub, sIdx) => `
+                            <div style="display:flex; justify-content:space-between; background:var(--bg); padding:6px 8px; border-radius:4px; border:1px solid var(--border); gap:10px; align-items:center;">
+                                <input type="text" id="editSubName-${item.id}-${sIdx}" value="${sub.name}" oninput="syncSubItems('${item.id}')" style="flex:1; padding:6px; min-width:100px;">
+                                <div style="display:flex; gap:10px; align-items:center;">
+                                    <input type="text" class="math-input" id="editSubCost-${item.id}-${sIdx}" value="${sub.cost}" oninput="syncSubItems('${item.id}')" onblur="this.value=parseCostExpression(this.value); syncSubItems('${item.id}');" title="Cost or math formula" style="width:80px; padding:6px; text-align:right;">
+                                    <button class="btn-danger" style="padding:6px 10px; font-size:0.9em; font-weight:bold;" onclick="deleteSubItem('${item.id}', ${sIdx})">X</button>
+                                </div>
+                            </div>
+                        `).join('')}
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap: wrap; align-items: center;">
+                        <input type="text" id="subName-${item.id}" placeholder="Sub-item name" style="flex:1; min-width: 120px; padding: 8px;" onkeydown="if(event.key==='Enter') { addSubItem('${item.id}'); event.stopPropagation(); event.preventDefault(); }">
+                        <div style="position:relative; display:inline-flex; align-items:center;">
+                            <input type="text" class="math-input" id="subCost-${item.id}" placeholder="Cost (e.g. 10+20)" title="Enter numbers or formula to sum (e.g. 15+20+35 or 15 20 35)" style="width:130px; padding:8px 30px 8px 8px;" oninput="updateSubCostPreview('${item.id}')" onkeydown="if(event.key==='Enter') { addSubItem('${item.id}'); event.stopPropagation(); event.preventDefault(); }">
+                            <button type="button" title="Multi-number Sum Calculator" onclick="toggleSumHelper('${item.id}')" style="position:absolute; right:2px; padding:3px 6px; font-size:0.9em; background:transparent; border:none; cursor:pointer; color:var(--accent); font-weight:bold;">∑</button>
+                        </div>
+                        <button onclick="addSubItem('${item.id}')" style="padding: 8px 14px; background: #2196f3; flex-shrink: 0; white-space: nowrap; font-weight:bold;">Add</button>
+                    </div>
+                    <div id="subCostPreview-${item.id}" style="font-size:0.85em; color:var(--accent); font-weight:bold; margin-top:4px; display:none;"></div>
+                    <div id="sumHelperDrawer-${item.id}" style="display:none; margin-top:8px; padding:10px; background:rgba(0,0,0,0.25); border:1px solid var(--border); border-radius:6px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+                            <span style="font-size:0.85em; font-weight:bold; color:var(--text);">🔢 Sum Multiple Numbers</span>
+                            <button type="button" class="btn-secondary" style="padding:2px 6px; font-size:0.75em;" onclick="toggleSumHelper('${item.id}')">Close</button>
+                        </div>
+                        <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Type or paste lots of numbers below (separated by spaces, +, commas, or new lines):</div>
+                        <textarea id="sumHelperText-${item.id}" placeholder="12.50&#10;45&#10;19.99&#10;30" style="width:100%; height:60px; font-family:monospace; font-size:0.85em; padding:6px; background:var(--bg); border:1px solid var(--border); border-radius:4px; color:var(--text); resize:vertical;" oninput="updateSumHelperPreview('${item.id}')"></textarea>
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
+                            <span id="sumHelperStats-${item.id}" style="font-weight:bold; color:var(--accent); font-size:0.9em;">Total: 0.00₾ (0 numbers)</span>
+                            <button type="button" style="padding:5px 12px; font-size:0.85em; background:var(--accent); font-weight:bold;" onclick="applySumHelperToSubCost('${item.id}')">Insert Sum</button>
                         </div>
                     </div>
-                `).join('')}
-            </div>
-            <div style="display:flex; gap:6px; flex-wrap: wrap; align-items: center;">
-                <input type="text" id="subName-${item.id}" placeholder="Sub-item name" style="flex:1; min-width: 120px; padding: 8px;" onkeydown="if(event.key==='Enter') { addSubItem('${item.id}'); event.stopPropagation(); event.preventDefault(); }">
-                <div style="position:relative; display:inline-flex; align-items:center;">
-                    <input type="text" class="math-input" id="subCost-${item.id}" placeholder="Cost (e.g. 10+20)" title="Enter numbers or formula to sum (e.g. 15+20+35 or 15 20 35)" style="width:130px; padding:8px 30px 8px 8px;" oninput="updateSubCostPreview('${item.id}')" onkeydown="if(event.key==='Enter') { addSubItem('${item.id}'); event.stopPropagation(); event.preventDefault(); }">
-                    <button type="button" title="Multi-number Sum Calculator" onclick="toggleSumHelper('${item.id}')" style="position:absolute; right:2px; padding:3px 6px; font-size:0.9em; background:transparent; border:none; cursor:pointer; color:var(--accent); font-weight:bold;">∑</button>
                 </div>
-                <button onclick="addSubItem('${item.id}')" style="padding: 8px 14px; background: #2196f3; flex-shrink: 0; white-space: nowrap; font-weight:bold;">Add</button>
-            </div>
-            <div id="subCostPreview-${item.id}" style="font-size:0.85em; color:var(--accent); font-weight:bold; margin-top:4px; display:none;"></div>
-            <div id="sumHelperDrawer-${item.id}" style="display:none; margin-top:8px; padding:10px; background:rgba(0,0,0,0.25); border:1px solid var(--border); border-radius:6px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-                    <span style="font-size:0.85em; font-weight:bold; color:var(--text);">🔢 Sum Multiple Numbers</span>
-                    <button type="button" class="btn-secondary" style="padding:2px 6px; font-size:0.75em;" onclick="toggleSumHelper('${item.id}')">Close</button>
+                
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; background: var(--bg); padding: 15px; border-radius: 6px; border: 1px solid var(--border); max-height: 150px; overflow-y: auto;" id="editTagsGroup-${item.id}">
+                    ${state.tags.map(t => {
+                        let isSel = item.tags.includes(t);
+                        return `
+                        <label style="cursor:pointer; margin:0;">
+                            <input type="checkbox" value="${t}" class="edit-tag-cb-${item.id}" ${isSel ? 'checked' : ''} style="display:none;" onchange="this.nextElementSibling.style.opacity = this.checked ? 1 : 0.4">
+                            <span class="tag-badge" style="opacity: ${isSel ? 1 : 0.4}; display:inline-block; padding: 6px 10px; font-size:0.9em;">${t}</span>
+                        </label>`;
+                    }).join('')}
                 </div>
-                <div style="font-size:0.75em; color:#aaa; margin-bottom:6px;">Type or paste lots of numbers below (separated by spaces, +, commas, or new lines):</div>
-                <textarea id="sumHelperText-${item.id}" placeholder="12.50&#10;45&#10;19.99&#10;30" style="width:100%; height:60px; font-family:monospace; font-size:0.85em; padding:6px; background:var(--bg); border:1px solid var(--border); border-radius:4px; color:var(--text); resize:vertical;" oninput="updateSumHelperPreview('${item.id}')"></textarea>
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
-                    <span id="sumHelperStats-${item.id}" style="font-weight:bold; color:var(--accent); font-size:0.9em;">Total: 0.00₾ (0 numbers)</span>
-                    <button type="button" style="padding:5px 12px; font-size:0.85em; background:var(--accent); font-weight:bold;" onclick="applySumHelperToSubCost('${item.id}')">Insert Sum</button>
+                
+                <div style="display:flex; align-items:center; gap:10px; margin-top:10px; border-top: 1px dashed var(--border); padding-top: 10px;">
+                    <div style="display:flex; flex-wrap:wrap; gap: 6px; flex:1;">
+                        ${quickColorsHtml}
+                    </div>
+                    <div style="display:flex; flex-direction:column; align-items:center; gap:2px;">
+                        <span style="font-size:0.75em; color:#aaa;">Custom</span>
+                        <input type="color" id="editColor-${item.id}" value="${item.color}" style="padding:0; width:35px; height:35px; cursor:pointer; border:none; background:transparent;">
+                    </div>
                 </div>
-            </div>
-        </div>
-        
-        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; background: var(--bg); padding: 15px; border-radius: 6px; border: 1px solid var(--border); max-height: 150px; overflow-y: auto;" id="editTagsGroup-${item.id}">
-            ${state.tags.map(t => {
-                let isSel = item.tags.includes(t);
-                return `
-                <label style="cursor:pointer; margin:0;">
-                    <input type="checkbox" value="${t}" class="edit-tag-cb-${item.id}" ${isSel ? 'checked' : ''} style="display:none;" onchange="this.nextElementSibling.style.opacity = this.checked ? 1 : 0.4">
-                    <span class="tag-badge" style="opacity: ${isSel ? 1 : 0.4}; display:inline-block; padding: 6px 10px; font-size:0.9em;">${t}</span>
-                </label>`;
-            }).join('')}
-        </div>
-        
-        <div style="display:flex; align-items:center; gap:10px; margin-top:10px; border-top: 1px dashed var(--border); padding-top: 10px;">
-            <div style="display:flex; flex-wrap:wrap; gap: 6px; flex:1;">
-                ${quickColorsHtml}
-            </div>
-            <div style="display:flex; flex-direction:column; align-items:center; gap:2px;">
-                <span style="font-size:0.75em; color:#aaa;">Custom</span>
-                <input type="color" id="editColor-${item.id}" value="${item.color}" style="padding:0; width:35px; height:35px; cursor:pointer; border:none; background:transparent;">
-            </div>
-        </div>
-        <div style="margin-top:10px; border-top:1px dashed var(--border); padding-top:10px;">
-            <div style="font-size:0.85em; font-weight:bold; color:var(--accent); margin-bottom:5px;">Item History:</div>
-            <div style="max-height: 100px; overflow-y:auto; background:var(--bg); padding:5px 8px; border-radius:4px;">
-                ${itemHistHtml}
-            </div>
-        </div>
-    </div>`;
-        } else {
-            let hasSubItems = item.subItems && item.subItems.length > 0;
-            let conversionHtml = item.currency === 'USD' ? `<span style="font-size:0.85em; color:#aaa; margin-left:5px;">(~${fmt(toGEL(item.qty * item.cost, 'USD'))}₾)</span>` : '';
-            return `
-    <div class="page-item-card ${item.done ? 'done' : ''}" style="border-color: ${item.color}"
-         onclick="toggleEditItem('${item.id}')" draggable="true" ondragstart="pageItemDragStart(event, '${item.id}')" 
-         ondragover="event.preventDefault()" ondrop="pageItemDrop(event, '${item.id}')">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-            <strong style="font-size: 1.2em; color: ${item.isIncome ? 'var(--accent)' : 'inherit'}">${item.isIncome ? '➕' : ''} ${item.name}</strong>
-            <div>
-                <button class="btn-danger" style="padding: 4px 8px;" onclick="deleteItem('${item.id}'); event.stopPropagation();">X</button>
-            </div>
-        </div>
-        <div style="font-size: 1.1em; margin-bottom: 10px;">${item.qty}x ${fmtCurr(item.cost, item.currency)} = <b style="font-size: 1.2em;">${fmtCurr(item.qty * item.cost, item.currency)}</b> ${conversionHtml}</div>
-        
-        ${hasSubItems ? `
-            <div style="margin: 10px 0; background: var(--bg); padding: 10px; border-radius: 6px; border: 1px solid var(--border);">
-                <div style="font-size: 0.8em; color: var(--accent); margin-bottom: 6px; font-weight:bold; letter-spacing:1px; text-transform: uppercase;">Included Items:</div>
-                <ul style="margin: 0; padding-left: 20px; font-size: 0.9em; color: var(--text);">
-                    ${item.subItems.map(s => `<li style="margin-bottom:3px;">${s.name} - <strong>${s.cost}</strong></li>`).join('')}
-                </ul>
-            </div>
-        ` : ''}
+                <div style="margin-top:10px; border-top:1px dashed var(--border); padding-top:10px;">
+                    <div style="font-size:0.85em; font-weight:bold; color:var(--accent); margin-bottom:5px;">Item History:</div>
+                    <div style="max-height: 100px; overflow-y:auto; background:var(--bg); padding:5px 8px; border-radius:4px;">
+                        ${itemHistHtml}
+                    </div>
+                </div>
+            </div>`;
+                } else {
+                    let hasSubItems = item.subItems && item.subItems.length > 0;
+                    let conversionHtml = item.currency === 'USD' ? `<span style="font-size:0.85em; color:#aaa; margin-left:5px;">(~${fmt(toGEL(item.qty * item.cost, 'USD'))}₾)</span>` : '';
+                    return `
+            <div class="page-item-card ${item.done ? 'done' : ''}" id="page-item-${item.id}" style="border-color: ${item.color}"
+                 onclick="toggleEditItem('${item.id}')" draggable="true" ondragstart="pageItemDragStart(event, '${item.id}')" 
+                 ondragover="event.preventDefault()" ondrop="pageItemDrop(event, '${item.id}')">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                    <strong style="font-size: 1.2em; color: ${item.isIncome ? 'var(--accent)' : 'inherit'}">${item.isIncome ? '➕' : ''} ${item.name}</strong>
+                    <div>
+                        <button class="btn-danger" style="padding: 4px 8px;" onclick="deleteItem('${item.id}'); event.stopPropagation();">X</button>
+                    </div>
+                </div>
+                <div style="font-size: 1.1em; margin-bottom: 10px;">${item.qty}x ${fmtCurr(item.cost, item.currency)} = <b style="font-size: 1.2em;">${fmtCurr(item.qty * item.cost, item.currency)}</b> ${conversionHtml}</div>
+                
+                ${hasSubItems ? `
+                    <div style="margin: 10px 0; background: var(--bg); padding: 10px; border-radius: 6px; border: 1px solid var(--border);">
+                        <div style="font-size: 0.8em; color: var(--accent); margin-bottom: 6px; font-weight:bold; letter-spacing:1px; text-transform: uppercase;">Included Items:</div>
+                        <ul style="margin: 0; padding-left: 20px; font-size: 0.9em; color: var(--text);">
+                            ${item.subItems.map(s => `<li style="margin-bottom:3px;">${s.name} - <strong>${s.cost}</strong></li>`).join('')}
+                        </ul>
+                    </div>
+                ` : ''}
 
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="display:flex; gap:4px; flex-wrap:wrap;">${item.tags.map(t => `<span class="tag-badge" onclick="event.stopPropagation();">${t}</span>`).join('')}</div>
-            <label style="cursor:pointer;" onclick="event.stopPropagation();"><input type="checkbox" ${item.done ? 'checked' : ''} onchange="toggleDone('${activeMonth}', '${item.id}');"> Mark Done</label>
-        </div>
-    </div>`;
-        }
-    };
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <div style="display:flex; gap:4px; flex-wrap:wrap;">${item.tags.map(t => `<span class="tag-badge" onclick="event.stopPropagation();">${t}</span>`).join('')}</div>
+                    <label style="cursor:pointer;" onclick="event.stopPropagation();"><input type="checkbox" ${item.done ? 'checked' : ''} onchange="toggleDone('${activeMonth}', '${item.id}');"> Mark Done</label>
+                </div>
+            </div>`;
+                }
+            };
 
-    
-    
-    let allTags = [...state.tags];
-    let hasUntagged = items.some(i => !i.tags || i.tags.length === 0);
-    if (hasUntagged && !allTags.includes("Untagged")) {
-        allTags.push("Untagged");
-    }
+            let container = document.getElementById('pageItemsContainer');
+            container.className = 'page-content ' + state.settings.pageLayout;
+            let incHtml = incomes.map(renderCard).join('');
+            let expHtml = expenses.map(renderCard).join('');
 
-    let searchVal = (document.getElementById('monthTagSearchInput')?.value || '').toLowerCase().trim();
-
-    // Group items into tagStats and apply inner item sorting
-    let tagStats = allTags.map(t => {
-        let tagItems = items.filter(i => {
-            if (t === "Untagged") return !i.tags || i.tags.length === 0;
-            return i.tags && i.tags.includes(t);
-        });
-
-        // Sort items inside this tag
-        if (sortType === 'costDesc') {
-            tagItems.sort((a, b) => toGEL(b.cost * b.qty, b.currency) - toGEL(a.cost * a.qty, a.currency));
-        } else if (sortType === 'costAsc') {
-            tagItems.sort((a, b) => toGEL(a.cost * a.qty, a.currency) - toGEL(b.cost * b.qty, b.currency));
-        } else if (sortType === 'name') {
-            tagItems.sort((a, b) => a.name.localeCompare(b.name));
+            container.innerHTML = `
+        ${incomes.length > 0 ? `<div class="page-section-title" style="color:var(--accent);">➕ Income</div>${incHtml}` : ''}
+        ${expenses.length > 0 ? `<div class="page-section-title">➖ Expenses</div>${expHtml}` : ''}
+    `;
+            renderMonthTagBudgets();
         }
 
-        let exps = tagItems.filter(i => !i.isIncome);
-        let incs = tagItems.filter(i => i.isIncome);
-        let spent = exps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
-        let inc = incs.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
-        return {
-            tag: t,
-            items: tagItems,
-            expenses: exps,
-            incomes: incs,
-            spent: fmt(spent),
-            income: fmt(inc),
-            count: tagItems.length
-        };
-    });
-
-    // Sort tag sections
-    if (sortType === 'tag') {
-        tagStats.sort((a, b) => a.tag.localeCompare(b.tag));
-    } else if (sortType === 'costAsc') {
-        tagStats.sort((a, b) => {
-            if (a.count > 0 && b.count === 0) return -1;
-            if (b.count > 0 && a.count === 0) return 1;
-            if (a.spent !== b.spent) return a.spent - b.spent;
-            return a.tag.localeCompare(b.tag);
-        });
-    } else {
-        // 'topSpent', 'costDesc', 'name'
-        tagStats.sort((a, b) => {
-            if (b.spent !== a.spent) return b.spent - a.spent;
-            if (b.count !== a.count) return b.count - a.count;
-            return a.tag.localeCompare(b.tag);
-        });
-    }
-
-    let filteredTagStats = tagStats.filter(ts => {
-        if (hideEmptyMonthTags && ts.count === 0) return false;
-        if (!searchVal) return true;
-        if (ts.tag.toLowerCase().includes(searchVal)) return true;
-        return ts.items.some(i => i.name.toLowerCase().includes(searchVal));
-    });
-
-    let badgeEl = document.getElementById('monthTagCountBadge');
-    if (badgeEl) {
-        let activeCount = tagStats.filter(ts => ts.count > 0).length;
-        badgeEl.innerText = `Showing ${filteredTagStats.length} of ${allTags.length} tags (${activeCount} with items)`;
-    }
-
-    if (filteredTagStats.length === 0) {
-        container.innerHTML = `<div style="padding:30px; text-align:center; color:#aaa; font-size:1.1em; background:var(--panel); border-radius:8px; border:1px dashed var(--border);">No tags match "${searchVal}". Click "Manage Tags" above to create one.</div>`;
-        return;
-    }
-
-    container.innerHTML = filteredTagStats.map(ts => {
-        let t = ts.tag;
-        let tagIdx = state.tags.indexOf(t);
-        let tagColor = t === "Untagged" ? "#888888" : (presetColors[tagIdx % presetColors.length] || "var(--accent)");
-        let itemsHtml = ts.items.map(renderCard).join('');
-
-        return `
-        <div class="month-tag-section" id="tagSection-${t}">
-            <div class="month-tag-header">
-                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-                    <span class="tag-badge" style="font-size:1.05em; padding:6px 14px; font-weight:bold; border-left:4px solid ${tagColor};">${t}</span>
-                    <span style="font-size:0.95em; color:var(--text);">
-                        Total Spent: <strong class="${ts.spent > 0 ? 'neg' : ''}">${ts.spent}₾</strong>
-                        ${ts.income > 0 ? ` | Inflow: <strong class="pos">+${ts.income}₾</strong>` : ''}
-                        <span style="color:#aaa; font-size:0.85em; margin-left:4px;">(${ts.count} item${ts.count !== 1 ? 's' : ''})</span>
-                    </span>
-                </div>
-            </div>
-
-            <!-- Inline Quick Add into this Tag -->
-            <div class="month-tag-quick-add">
-                <span style="font-size:0.85em; font-weight:bold; color:var(--accent);">➕ Quick Add:</span>
-                <input type="text" id="quickItemName-${t}" placeholder="Item name (e.g. Bag)" style="flex:1; min-width:140px;" onkeydown="if(event.key==='Enter') addQuickItemToTag('${t}')">
-                <input type="text" class="math-input" id="quickItemCost-${t}" placeholder="Cost (e.g. 10)" style="width:90px;" onkeydown="if(event.key==='Enter') addQuickItemToTag('${t}')">
-                <select id="quickItemCurr-${t}" style="width:55px;">
-                    <option value="GEL">₾</option>
-                    <option value="USD">$</option>
-                </select>
-                <select id="quickItemType-${t}" style="width:110px;">
-                    <option value="expense">➖ Expense</option>
-                    <option value="income">➕ Income</option>
-                </select>
-                <button onclick="addQuickItemToTag('${t}')" style="background:var(--accent); color:white; font-weight:bold; padding:8px 14px; white-space:nowrap;">+ Add to ${t}</button>
-            </div>
-
-            <!-- Items List (Layout mode: grid vs vertical) -->
-            ${ts.count > 0 ? `
-            <div class="month-tag-items-container ${layoutClass}">
-                ${itemsHtml}
-            </div>` : `
-            <div class="month-tag-empty-placeholder">
-                <span>🏷️ No items under <strong>${t}</strong> in this month yet. Use the quick input above to add one!</span>
-            </div>`}
-        </div>`;
-    }).join('');
-}
 function toggleEditItem(id) { let item = getActiveItemsArray().find(i => i.id === id); if (item) { item.isEditing = !item.isEditing; renderPageItems(); } }
 
 function saveEditItem(id) {
     syncSubItems(id);
     let item = getActiveItemsArray().find(i => i.id === id);
     if (item) {
+        recordState('Save Edit Item');
         let newName = document.getElementById(`editName-${id}`).value;
 
         let hasSubItems = item.subItems && item.subItems.length > 0;
@@ -1914,6 +1897,7 @@ function saveEditItem(id) {
 
 function deleteItem(id) {
     if (confirm("Are you sure you want to delete this entry?")) {
+        recordState('Delete Item');
         let arr = getActiveItemsArray();
         let idx = arr.findIndex(i => i.id === id);
         let item = arr[idx];
@@ -1930,6 +1914,7 @@ function toggleDone(targetMonth, id) {
     let arr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items;
     let item = arr.find(i => i.id === id);
     if (item) {
+        recordState('Toggle Done');
         item.done = !item.done;
         logHistory(id, item.name, 'EDIT', `Marked as ${item.done ? 'Done' : 'Pending'}`);
     }
@@ -1938,10 +1923,10 @@ function toggleDone(targetMonth, id) {
 }
 
 function dashDragStart(ev, id, sourceMonth) { draggedDashItemId = id; draggedDashSourceMonth = sourceMonth; ev.dataTransfer.setData("id", id); ev.dataTransfer.setData("sourceMonth", sourceMonth); }
-function dropToMonth(ev, targetMonth) { let id = ev.dataTransfer.getData("id"); let sourceMonth = ev.dataTransfer.getData("sourceMonth"); if (sourceMonth && sourceMonth !== targetMonth) { let sArr = sourceMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][sourceMonth].items; let tArr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items; tArr.push(sArr.splice(sArr.findIndex(i => i.id === id), 1)[0]); renderBoard(); renderExtras(); } }
+function dropToMonth(ev, targetMonth) { let id = ev.dataTransfer.getData("id"); let sourceMonth = ev.dataTransfer.getData("sourceMonth"); if (sourceMonth && sourceMonth !== targetMonth) { recordState('Move Item Month'); let sArr = sourceMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][sourceMonth].items; let tArr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items; tArr.push(sArr.splice(sArr.findIndex(i => i.id === id), 1)[0]); renderBoard(); renderExtras(); } }
 function dashDropOnItem(ev, targetId, targetMonth) { ev.preventDefault(); ev.stopPropagation(); if (!draggedDashItemId) return; let sArr = draggedDashSourceMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][draggedDashSourceMonth].items; let tArr = targetMonth === 'LongTerm' ? state.longTerm.items : state.years[currentYear][targetMonth].items; let dIdx = sArr.findIndex(i => i.id === draggedDashItemId); let [draggedItem] = sArr.splice(dIdx, 1); let tIdx = tArr.findIndex(i => i.id === targetId); tArr.splice(tIdx, 0, draggedItem); draggedDashItemId = null; draggedDashSourceMonth = null; renderBoard(); renderExtras(); autoSave(); }
 function pageItemDragStart(ev, id) { draggedPageItemId = id; }
-function pageItemDrop(ev, targetId) { ev.preventDefault(); if (draggedPageItemId === targetId || !draggedPageItemId) return; let items = getActiveItemsArray(); let dIdx = items.findIndex(i => i.id === draggedPageItemId); let tIdx = items.findIndex(i => i.id === targetId); items.splice(tIdx, 0, items.splice(dIdx, 1)[0]); draggedPageItemId = null; document.getElementById('pageSort').value = 'none'; renderPageItems(); autoSave(); }
+function pageItemDrop(ev, targetId) { ev.preventDefault(); if (draggedPageItemId === targetId || !draggedPageItemId) return; recordState('Reorder Items'); let items = getActiveItemsArray(); let dIdx = items.findIndex(i => i.id === draggedPageItemId); let tIdx = items.findIndex(i => i.id === targetId); items.splice(tIdx, 0, items.splice(dIdx, 1)[0]); draggedPageItemId = null; document.getElementById('pageSort').value = 'none'; renderPageItems(); autoSave(); }
 
 function openTagsModal() { document.getElementById('tagsModal').style.display = 'flex'; renderTags(); }
 function renderTags() {
@@ -1987,6 +1972,15 @@ function closeAnalyticsPage() {
     document.getElementById('analyticsView').style.display = 'none';
     if (activeMonth) {
         document.getElementById('monthView').style.display = 'flex';
+        let footer = document.getElementById('pageFooterElem');
+        let btn = document.getElementById('showFooterBtn');
+        if (footerAddEntryHidden) {
+            if (footer) footer.style.display = 'none';
+            if (btn) btn.style.display = 'flex';
+        } else {
+            if (footer) footer.style.display = 'flex';
+            if (btn) btn.style.display = 'none';
+        }
         renderPageItems();
     } else {
         document.getElementById('dashboardView').style.display = 'flex';
@@ -2320,13 +2314,23 @@ function renderAnalyticsUI(initSelects = false) {
     chartContainer.innerHTML = html;
 }
 function autoSave() {
+    // If data was marked as uploaded, unmark it now because data changed!
+    if (state.dataUploaded) {
+        state.dataUploaded = false;
+        updateUploadStatusBadge();
+        let check = document.getElementById('dataUploadedSetting');
+        if (check) check.checked = false;
+        let txt = document.getElementById('dataUploadedStatusText');
+        if (txt) txt.innerHTML = '<span style="color:#ff9800; font-weight:600;">⚠️ Local data has been modified since last backup upload.</span>';
+    }
     if (document.getElementById('autosave').checked) {
         localStorage.setItem('financeDataV10', JSON.stringify(state));
         let d = new Date();
         let el = document.getElementById('save-status');
-        el.innerText = `Autosaved ${d.getHours()}:${d.getMinutes().toString().padStart(2, '0')}`;
+        if (el) el.innerText = `Autosaved ${d.getHours()}:${d.getMinutes().toString().padStart(2, '0')}`;
     } else {
-        document.getElementById('save-status').innerText = 'Autosave Disabled';
+        let el = document.getElementById('save-status');
+        if (el) el.innerText = 'Autosave Disabled';
     }
 }
 
@@ -2678,5 +2682,698 @@ changeTheme = function(th) {
     const themeColors = { dark: '#1e1e1e', light: '#f5f7fa', ocean: '#0f172a', sunset: '#2a1610', nature: '#f0f4f0', berry: '#2d1b2e' };
     document.querySelector('meta[name="theme-color"]').content = themeColors[th] || '#1e1e1e';
 };
+
+// ============================================================================
+// 1. UNDO / REDO ENGINE (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
+// ============================================================================
+
+function recordState(actionDesc) {
+    if (isUndoRedoActive) return;
+    try {
+        let snapshot = JSON.stringify(state);
+        if (undoStack.length > 0 && undoStack[undoStack.length - 1] === snapshot) {
+            return;
+        }
+        undoStack.push(snapshot);
+        if (undoStack.length > MAX_UNDO_STACK) {
+            undoStack.shift();
+        }
+        redoStack = [];
+        updateUndoRedoUI();
+    } catch (e) {
+        console.error("Failed to record undo state", e);
+    }
+}
+
+function performUndo() {
+    if (undoStack.length === 0) return;
+    isUndoRedoActive = true;
+    try {
+        redoStack.push(JSON.stringify(state));
+        let prevSnapshot = undoStack.pop();
+        state = JSON.parse(prevSnapshot);
+
+        if (!state.settings) state.settings = {};
+        if (!state.tags) state.tags = ["Essentials", "Hardware", "Leisure", "Savings"];
+        if (!state.piggyBanks) state.piggyBanks = [];
+        if (!state.loans) state.loans = [];
+        if (!state.subscriptions) state.subscriptions = [];
+
+        localStorage.setItem('financeDataV10', JSON.stringify(state));
+
+        if (activeMonth !== null) {
+            renderPageItems();
+        }
+        renderBoard();
+        renderExtras();
+        updateUploadStatusBadge();
+        updateSubscriptionsUI();
+        if (state.settings.enableTagBudgets && activeMonth) {
+            renderMonthTagBudgets();
+        }
+        showToast("↩️ Undo successful");
+    } catch (e) {
+        console.error("Undo error", e);
+    } finally {
+        isUndoRedoActive = false;
+        updateUndoRedoUI();
+    }
+}
+
+function performRedo() {
+    if (redoStack.length === 0) return;
+    isUndoRedoActive = true;
+    try {
+        undoStack.push(JSON.stringify(state));
+        let nextSnapshot = redoStack.pop();
+        state = JSON.parse(nextSnapshot);
+
+        if (!state.settings) state.settings = {};
+        if (!state.tags) state.tags = ["Essentials", "Hardware", "Leisure", "Savings"];
+        if (!state.piggyBanks) state.piggyBanks = [];
+        if (!state.loans) state.loans = [];
+        if (!state.subscriptions) state.subscriptions = [];
+
+        localStorage.setItem('financeDataV10', JSON.stringify(state));
+
+        if (activeMonth !== null) {
+            renderPageItems();
+        }
+        renderBoard();
+        renderExtras();
+        updateUploadStatusBadge();
+        updateSubscriptionsUI();
+        if (state.settings.enableTagBudgets && activeMonth) {
+            renderMonthTagBudgets();
+        }
+        showToast("↪️ Redo successful");
+    } catch (e) {
+        console.error("Redo error", e);
+    } finally {
+        isUndoRedoActive = false;
+        updateUndoRedoUI();
+    }
+}
+
+function updateUndoRedoUI() {
+    let uBtn = document.getElementById('undoBtn');
+    let rBtn = document.getElementById('redoBtn');
+    if (uBtn) {
+        let canUndo = undoStack.length > 0;
+        uBtn.disabled = !canUndo;
+        uBtn.style.opacity = canUndo ? "1" : "0.4";
+        uBtn.style.cursor = canUndo ? "pointer" : "not-allowed";
+    }
+    if (rBtn) {
+        let canRedo = redoStack.length > 0;
+        rBtn.disabled = !canRedo;
+        rBtn.style.opacity = canRedo ? "1" : "0.4";
+        rBtn.style.cursor = canRedo ? "pointer" : "not-allowed";
+    }
+}
+
+
+// ============================================================================
+// 2. DASHBOARD GLOBAL SEARCH (Transactions, Months, Tags, Amounts)
+// ============================================================================
+
+function handleGlobalSearch(val) {
+    let query = (val || '').trim().toLowerCase();
+    let resContainer = document.getElementById('globalSearchResults');
+    let clearBtn = document.getElementById('globalSearchClearBtn');
+
+    if (!resContainer) return;
+
+    if (!query) {
+        resContainer.style.display = 'none';
+        resContainer.innerHTML = '';
+        if (clearBtn) clearBtn.style.display = 'none';
+        return;
+    }
+
+    if (clearBtn) clearBtn.style.display = 'inline-flex';
+
+    let results = [];
+
+    // Search across all years and months
+    for (let y in state.years) {
+        months.forEach(m => {
+            let mData = state.years[y]?.[m];
+            if (mData && mData.items) {
+                mData.items.forEach(item => {
+                    let match = false;
+                    let matchReason = '';
+
+                    if (item.name && item.name.toLowerCase().includes(query)) {
+                        match = true;
+                        matchReason = 'name';
+                    } else if (String(item.cost).includes(query) || String(item.qty * item.cost).includes(query)) {
+                        match = true;
+                        matchReason = 'amount';
+                    } else if (item.tags && item.tags.some(t => t.toLowerCase().includes(query))) {
+                        match = true;
+                        matchReason = 'tag';
+                    } else if (item.subItems && item.subItems.some(s => s.name.toLowerCase().includes(query))) {
+                        match = true;
+                        matchReason = 'subitem';
+                    }
+
+                    if (match) {
+                        results.push({
+                            item: item,
+                            year: parseInt(y),
+                            month: m,
+                            matchReason: matchReason
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    // Search Long Term items
+    if (state.longTerm && state.longTerm.items) {
+        state.longTerm.items.forEach(item => {
+            let match = false;
+            let matchReason = '';
+
+            if (item.name && item.name.toLowerCase().includes(query)) {
+                match = true;
+                matchReason = 'name';
+            } else if (String(item.cost).includes(query)) {
+                match = true;
+                matchReason = 'amount';
+            } else if (item.tags && item.tags.some(t => t.toLowerCase().includes(query))) {
+                match = true;
+                matchReason = 'tag';
+            }
+
+            if (match) {
+                results.push({
+                    item: item,
+                    year: null,
+                    month: 'LongTerm',
+                    matchReason: matchReason
+                });
+            }
+        });
+    }
+
+    resContainer.style.display = 'flex';
+
+    if (results.length === 0) {
+        resContainer.innerHTML = `
+            <div style="text-align:center; color:#aaa; padding:15px; font-size:0.9em;">
+                No transactions found matching "<strong>${escapeHtml(query)}</strong>"
+            </div>
+        `;
+        return;
+    }
+
+    let countText = `Found ${results.length} transaction${results.length === 1 ? '' : 's'}:`;
+    let cardsHtml = results.slice(0, 60).map(res => {
+        let it = res.item;
+        let locationStr = res.month === 'LongTerm' ? '📌 Long Term' : `📅 ${res.month} ${res.year}`;
+        let amountFormatted = `${it.isIncome ? '+' : '-'}${fmtCurr(it.qty * it.cost, it.currency)}`;
+        let typeColor = it.isIncome ? '#4caf50' : '#f44336';
+        let tagsHtml = (it.tags || []).map(t => `<span class="tag-badge" style="font-size:0.75em;">${t}</span>`).join(' ');
+
+        return `
+            <div class="search-result-card" onclick="openMonthFromSearch('${res.month}', ${res.year}, '${it.id}')" title="Click to view in ${locationStr}">
+                <div style="display:flex; flex-direction:column; gap:4px; flex:1;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <strong style="font-size:1.02em;">${it.isIncome ? '➕' : ''} ${highlightText(it.name, query)}</strong>
+                        <span style="font-size:0.75em; background:var(--bg); border:1px solid var(--border); padding:2px 8px; border-radius:12px; color:#aaa;">${locationStr}</span>
+                        ${it.done ? '<span style="font-size:0.75em; color:#4caf50;">✓ Done</span>' : ''}
+                    </div>
+                    <div style="font-size:0.82em; color:#aaa; display:flex; gap:6px; align-items:center;">
+                        <span>${it.qty}x ${fmtCurr(it.cost, it.currency)}</span>
+                        ${tagsHtml}
+                    </div>
+                </div>
+                <div style="font-weight:bold; font-size:1.1em; color:${typeColor};">
+                    ${amountFormatted}
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    resContainer.innerHTML = `
+        <div class="search-results-summary-bar">
+            <span>${countText}</span>
+            <button class="btn-secondary" style="font-size:0.78em; padding:2px 8px;" onclick="clearGlobalSearch()">Close Results</button>
+        </div>
+        ${cardsHtml}
+        ${results.length > 60 ? `<div style="text-align:center; color:#aaa; font-size:0.85em; padding:6px;">Showing first 60 results...</div>` : ''}
+    `;
+}
+
+function clearGlobalSearch() {
+    let input = document.getElementById('globalSearchInput');
+    let resContainer = document.getElementById('globalSearchResults');
+    let clearBtn = document.getElementById('globalSearchClearBtn');
+    if (input) input.value = '';
+    if (resContainer) {
+        resContainer.style.display = 'none';
+        resContainer.innerHTML = '';
+    }
+    if (clearBtn) clearBtn.style.display = 'none';
+}
+
+function openMonthFromSearch(month, year, itemId) {
+    if (year && year !== currentYear) {
+        currentYear = year;
+        if (!state.years[currentYear]) generateYear(currentYear);
+        let yDisp = document.getElementById('yearDisplay');
+        if (yDisp) yDisp.innerText = currentYear;
+    }
+    openMonthPage(month);
+    if (itemId) {
+        setTimeout(() => {
+            let el = document.getElementById(`page-item-${itemId}`);
+            if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                el.style.outline = '2px solid var(--accent)';
+                el.style.boxShadow = '0 0 15px rgba(76, 175, 80, 0.6)';
+                setTimeout(() => {
+                    el.style.outline = '';
+                    el.style.boxShadow = '';
+                }, 2500);
+            }
+        }, 200);
+    }
+}
+
+function highlightText(text, term) {
+    if (!term || !text) return text || '';
+    let regex = new RegExp(`(${term.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&')})`, 'gi');
+    return String(text).replace(regex, '<span class="search-highlight">$1</span>');
+}
+
+function escapeHtml(text) {
+    if (!text) return '';
+    return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+
+// ============================================================================
+// 3. TAG BUDGET SPENDING LIMITS & VISUAL WARNING BARS
+// ============================================================================
+
+function toggleTagBudgetsSetting(enabled) {
+    let container = document.getElementById('tagBudgetsConfigContainer');
+    if (container) {
+        container.style.display = enabled ? 'flex' : 'none';
+    }
+}
+
+function renderTagBudgetsConfigInputs() {
+    let list = document.getElementById('tagBudgetsInputsList');
+    if (!list) return;
+    let tags = state.tags || [];
+    let budgets = (state.settings && state.settings.tagBudgets) || {};
+
+    if (tags.length === 0) {
+        list.innerHTML = `<div style="color:#aaa; font-size:0.85em; grid-column:1/-1;">No tags created yet. Add tags in the Tag Manager first.</div>`;
+        return;
+    }
+
+    list.innerHTML = tags.map(tag => {
+        let val = budgets[tag] !== undefined ? budgets[tag] : '';
+        return `
+            <div style="display:flex; flex-direction:column; gap:4px; background:var(--card); padding:8px 10px; border-radius:6px; border:1px solid var(--border);">
+                <span style="font-size:0.85em; font-weight:bold; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${tag}">🏷️ ${tag}</span>
+                <div style="display:flex; align-items:center; gap:4px;">
+                    <input type="number" class="num-input tag-budget-config-input" data-tag="${tag}" value="${val}" placeholder="Limit ₾" min="0" step="10" style="width:100%; padding:6px 8px; font-size:0.9em;">
+                    <span style="font-size:0.85em; color:#aaa;">₾</span>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+function renderMonthTagBudgets() {
+    let container = document.getElementById('monthTagBudgetsContainer');
+    if (!container) return;
+    if (!state.settings.enableTagBudgets || !activeMonth || activeMonth === 'LongTerm') {
+        container.style.display = 'none';
+        container.innerHTML = '';
+        return;
+    }
+
+    let mData = state.years[currentYear]?.[activeMonth];
+    if (!mData) {
+        container.style.display = 'none';
+        return;
+    }
+
+    let tagSpending = {};
+    (state.tags || []).forEach(t => tagSpending[t] = 0);
+
+    mData.items.forEach(i => {
+        if (!i.isIncome) {
+            let itemCostGEL = toGEL(i.cost * i.qty, i.currency);
+            if (i.tags && i.tags.length > 0) {
+                i.tags.forEach(t => {
+                    tagSpending[t] = (tagSpending[t] || 0) + itemCostGEL;
+                });
+            } else {
+                tagSpending['Untagged'] = (tagSpending['Untagged'] || 0) + itemCostGEL;
+            }
+        }
+    });
+
+    let budgets = (state.settings && state.settings.tagBudgets) || {};
+    let tagsWithLimits = Object.keys(budgets).filter(t => (budgets[t] || 0) > 0);
+
+    if (tagsWithLimits.length === 0) {
+        container.style.display = 'block';
+        container.innerHTML = `
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <span style="font-size:0.88em; color:#aaa;">🏷️ <strong>Tag Budget Spending Limits</strong> are enabled, but no limits are set yet.</span>
+                <button class="btn-secondary" style="font-size:0.82em; padding:4px 10px;" onclick="openSettingsModal()">⚙️ Set Limits in Settings</button>
+            </div>
+        `;
+        return;
+    }
+
+    container.style.display = 'block';
+    let cardsHtml = tagsWithLimits.map(tag => {
+        let limit = budgets[tag];
+        let spent = tagSpending[tag] || 0;
+        let pct = limit > 0 ? (spent / limit) * 100 : 0;
+        let displayPct = Math.round(pct);
+        let barWidth = Math.min(100, Math.max(0, pct));
+
+        let statusClass = 'safe';
+        let statusBadge = '';
+        let barColor = '#4caf50';
+
+        if (spent > limit) {
+            statusClass = 'danger';
+            barColor = '#f44336';
+            let over = fmt(spent - limit);
+            statusBadge = `<span style="background:rgba(244,67,54,0.2); color:#f44336; border:1px solid rgba(244,67,54,0.4); padding:2px 7px; border-radius:12px; font-size:0.75em; font-weight:bold;">⚠️ Over by ${over}₾</span>`;
+        } else if (pct >= 80) {
+            statusClass = 'warning';
+            barColor = '#ff9800';
+            statusBadge = `<span style="background:rgba(255,152,0,0.2); color:#ff9800; border:1px solid rgba(255,152,0,0.4); padding:2px 7px; border-radius:12px; font-size:0.75em; font-weight:bold;">⚡ ${displayPct}%</span>`;
+        } else {
+            statusClass = 'safe';
+            barColor = '#4caf50';
+            statusBadge = `<span style="background:rgba(76,175,80,0.2); color:#4caf50; border:1px solid rgba(76,175,80,0.4); padding:2px 7px; border-radius:12px; font-size:0.75em; font-weight:bold;">✓ ${displayPct}%</span>`;
+        }
+
+        return `
+            <div class="tag-budget-card" style="border-left: 4px solid ${barColor};">
+                <div class="tag-budget-card-top">
+                    <span style="font-weight:bold; font-size:0.9em; display:flex; align-items:center; gap:5px;">🏷️ ${tag}</span>
+                    ${statusBadge}
+                </div>
+                <div class="tag-budget-bar-outer">
+                    <div class="tag-budget-bar-inner" style="width: ${barWidth}%; background-color: ${barColor};"></div>
+                </div>
+                <div class="tag-budget-card-bottom">
+                    <span>Spent: <strong>${fmt(spent)}₾</strong></span>
+                    <span>Budget: <strong>${fmt(limit)}₾</strong></span>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    container.innerHTML = `
+        <div class="tag-budgets-header">
+            <span>🏷️ Tag Budget Spending Limits (${activeMonth})</span>
+            <button class="btn-secondary" style="font-size:0.78em; padding:3px 10px;" onclick="openSettingsModal()">⚙️ Adjust Limits</button>
+        </div>
+        <div class="tag-budgets-grid">
+            ${cardsHtml}
+        </div>
+    `;
+}
+
+
+// ============================================================================
+// 4. SUBSCRIPTIONS ENGINE (Toggle in Settings, Navbar Button, Multi-Month Duration)
+// ============================================================================
+
+function toggleSubscriptionsSetting(enabled) {
+    state.settings.enableSubscriptions = !!enabled;
+    updateSubscriptionsUI();
+    autoSave();
+}
+
+function updateSubscriptionsUI() {
+    let btn = document.getElementById('navSubscriptionsBtn');
+    if (btn) {
+        btn.style.display = state.settings.enableSubscriptions ? 'inline-block' : 'none';
+    }
+}
+
+function openSubscriptionsModal() {
+    let mSel = document.getElementById('subStartMonthInput');
+    if (mSel) {
+        let curM = activeMonth || months[new Date().getMonth()];
+        mSel.innerHTML = months.map(m => `<option value="${m}" ${m === curM ? 'selected' : ''}>${m}</option>`).join('');
+    }
+
+    let yInp = document.getElementById('subStartYearInput');
+    if (yInp) yInp.value = currentYear;
+
+    let tSel = document.getElementById('subTagInput');
+    if (tSel) {
+        tSel.innerHTML = (state.tags || []).map(t => `<option value="${t}">${t}</option>`).join('');
+    }
+
+    renderSubscriptionsList();
+    document.getElementById('subscriptionsModal').style.display = 'flex';
+}
+
+function createSubscription() {
+    let nameInput = document.getElementById('subNameInput');
+    let costInput = document.getElementById('subCostInput');
+    let currInput = document.getElementById('subCurrencyInput');
+    let dayInput = document.getElementById('subDayInput');
+    let monthInput = document.getElementById('subStartMonthInput');
+    let yearInput = document.getElementById('subStartYearInput');
+    let durationInput = document.getElementById('subDurationInput');
+    let tagInput = document.getElementById('subTagInput');
+
+    let name = (nameInput?.value || '').trim();
+    if (!name) { alert("Please enter a subscription name (e.g. Netflix, Gym, Internet)"); return; }
+
+    let rawCost = costInput?.value || '';
+    let cost = parseCostExpression(rawCost);
+    if (isNaN(cost) || cost <= 0) { alert("Please enter a valid subscription cost"); return; }
+
+    let currency = currInput?.value || 'GEL';
+    let billingDay = parseInt(dayInput?.value) || 1;
+    if (billingDay < 1) billingDay = 1;
+    if (billingDay > 31) billingDay = 31;
+
+    let startMonth = monthInput?.value || months[0];
+    let startYear = parseInt(yearInput?.value) || currentYear;
+    let durationMonths = parseInt(durationInput?.value) || 12;
+    let tag = tagInput?.value || (state.tags && state.tags[0]) || 'Essentials';
+
+    recordState('Create Subscription');
+
+    let newSub = {
+        id: 'sub_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 4),
+        name: name,
+        cost: cost,
+        currency: currency,
+        billingDay: billingDay,
+        startMonth: startMonth,
+        startYear: startYear,
+        durationMonths: durationMonths,
+        tag: tag,
+        active: true,
+        createdAt: Date.now()
+    };
+
+    if (!state.subscriptions) state.subscriptions = [];
+    state.subscriptions.push(newSub);
+
+    // Automatically sync recurring items across the selected months
+    syncSubscriptionToMonths(newSub);
+
+    if (nameInput) nameInput.value = '';
+    if (costInput) costInput.value = '';
+
+    renderSubscriptionsList();
+    autoSave();
+    showToast(`🔄 Added subscription: ${name}`);
+}
+
+function syncSubscriptionToMonths(sub) {
+    if (!sub || !sub.active) return;
+    let startMonthIdx = months.indexOf(sub.startMonth);
+    if (startMonthIdx === -1) startMonthIdx = 0;
+    let startYear = parseInt(sub.startYear) || currentYear;
+    let duration = parseInt(sub.durationMonths);
+    let totalMonthsToSync = duration > 0 ? duration : 12;
+
+    for (let i = 0; i < totalMonthsToSync; i++) {
+        let mIndex = (startMonthIdx + i) % 12;
+        let yOffset = Math.floor((startMonthIdx + i) / 12);
+        let targetYear = startYear + yOffset;
+        let targetMonth = months[mIndex];
+
+        if (!state.years[targetYear]) generateYear(targetYear);
+        let mData = state.years[targetYear][targetMonth];
+        if (!mData) continue;
+
+        let existingIdx = mData.items.findIndex(it => it.subscriptionId === sub.id);
+        let itemName = `${sub.name} (Day ${sub.billingDay})`;
+        let itemTags = sub.tag ? [sub.tag] : ["Essentials"];
+
+        if (existingIdx === -1) {
+            mData.items.push({
+                id: 'subitem_' + sub.id + '_' + targetYear + '_' + targetMonth,
+                subscriptionId: sub.id,
+                name: itemName,
+                cost: sub.cost,
+                currency: sub.currency,
+                qty: 1,
+                isIncome: false,
+                tags: itemTags,
+                color: '#9c27b0',
+                done: false,
+                subItems: []
+            });
+        } else {
+            mData.items[existingIdx].cost = sub.cost;
+            mData.items[existingIdx].currency = sub.currency;
+            mData.items[existingIdx].name = itemName;
+        }
+    }
+
+    if (activeMonth) renderPageItems();
+    renderBoard();
+}
+
+function syncAllSubscriptionsToMonths() {
+    if (!state.subscriptions || state.subscriptions.length === 0) {
+        alert("No subscriptions created yet.");
+        return;
+    }
+    recordState('Sync All Subscriptions');
+    state.subscriptions.forEach(s => {
+        if (s.active) syncSubscriptionToMonths(s);
+    });
+    autoSave();
+    showToast("🔄 Synced all subscriptions to months");
+}
+
+function deleteSubscription(subId) {
+    let sub = (state.subscriptions || []).find(s => s.id === subId);
+    if (!sub) return;
+    if (!confirm(`Delete subscription "${sub.name}"?`)) return;
+
+    let removeFuture = confirm(`Would you also like to remove all uncompleted planner entries generated for "${sub.name}"?`);
+
+    recordState('Delete Subscription');
+
+    if (removeFuture) {
+        for (let y in state.years) {
+            months.forEach(m => {
+                if (state.years[y]?.[m]?.items) {
+                    state.years[y][m].items = state.years[y][m].items.filter(it => {
+                        if (it.subscriptionId === subId && !it.done) return false;
+                        return true;
+                    });
+                }
+            });
+        }
+    }
+
+    state.subscriptions = state.subscriptions.filter(s => s.id !== subId);
+    renderSubscriptionsList();
+    if (activeMonth) renderPageItems();
+    renderBoard();
+    autoSave();
+    showToast(`Deleted subscription "${sub.name}"`);
+}
+
+function renderSubscriptionsList() {
+    let list = document.getElementById('subscriptionsListContainer');
+    let countBadge = document.getElementById('subCountBadge');
+    if (!list) return;
+
+    let subs = state.subscriptions || [];
+    if (countBadge) countBadge.innerText = subs.length;
+
+    if (subs.length === 0) {
+        list.innerHTML = `
+            <div style="text-align:center; color:#aaa; padding:24px; font-size:0.95em;">
+                No recurring subscriptions added yet. Fill out the form above to add Netflix, Spotify, gym memberships, recurring bills, etc.
+            </div>
+        `;
+        return;
+    }
+
+    list.innerHTML = subs.map(sub => {
+        let durationLabel = sub.durationMonths > 0 ? `${sub.durationMonths} Months` : 'Ongoing / Indefinite';
+        let costDisplay = fmtCurr(sub.cost, sub.currency);
+        return `
+            <div class="sub-card">
+                <div style="display:flex; flex-direction:column; gap:4px; flex:1; min-width:200px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <strong style="font-size:1.05em;">🔄 ${sub.name}</strong>
+                        <span class="sub-badge">Day ${sub.billingDay}</span>
+                        ${sub.tag ? `<span class="tag-badge" style="font-size:0.75em;">${sub.tag}</span>` : ''}
+                    </div>
+                    <div style="font-size:0.85em; color:#aaa;">
+                        Starting <strong>${sub.startMonth} ${sub.startYear}</strong> • Duration: <strong>${durationLabel}</strong>
+                    </div>
+                </div>
+                <div style="display:flex; align-items:center; gap:12px;">
+                    <span style="font-weight:bold; font-size:1.15em; color:var(--text);">${costDisplay}/mo</span>
+                    <button class="btn-danger" style="padding:6px 10px; font-size:0.85em;" onclick="deleteSubscription('${sub.id}')" title="Delete Subscription">🗑️</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+
+// ============================================================================
+// 5. UPLOAD STATUS & EXTERNAL BACKUP SYNC
+// ============================================================================
+
+function setDataUploaded(checked) {
+    state.dataUploaded = !!checked;
+    let upCheck = document.getElementById('dataUploadedSetting');
+    if (upCheck) upCheck.checked = state.dataUploaded;
+    updateUploadStatusText();
+    updateUploadStatusBadge();
+    localStorage.setItem('financeDataV10', JSON.stringify(state));
+    showToast(state.dataUploaded ? "☁️ Marked as Uploaded" : "⚠️ Marked as Not Uploaded");
+}
+
+function updateUploadStatusBadge() {
+    let badge = document.getElementById('uploadStatusBadge');
+    if (!badge) return;
+    if (state.dataUploaded) {
+        badge.className = 'upload-status-badge uploaded';
+        badge.innerHTML = '☁️ Uploaded';
+        badge.title = 'External backup status: Synced. Click to open settings.';
+    } else {
+        badge.className = 'upload-status-badge modified';
+        badge.innerHTML = '⚠️ Backup Pending';
+        badge.title = 'External backup status: Changes made since last backup! Click to review in settings.';
+    }
+}
+
+function updateUploadStatusText() {
+    let text = document.getElementById('dataUploadedStatusText');
+    if (!text) return;
+    if (state.dataUploaded) {
+        text.innerHTML = '<span style="color:#4caf50; font-weight:600;">✅ Data is marked as uploaded and in sync with your external backup.</span>';
+    } else {
+        text.innerHTML = '<span style="color:#ff9800; font-weight:600;">⚠️ Local data has unbacked modifications. Check this box when you upload your backup.</span>';
+    }
+}
 
 init();
