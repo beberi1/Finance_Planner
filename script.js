@@ -571,7 +571,7 @@ function renderTopStats() {
 
     // --- Circle 2: Piggy bank planned investments in that month ---
     let totalMonthlyPiggyPlan = fmt(state.piggyBanks.reduce((s, p) => s + (p.monthlyPlan || 0), 0));
-    let piggyDeposited = fmt(mData.items.filter(i => !i.isIncome && i.done && (i.tags.includes("Piggy Bank") || i.tags.includes("Savings") || i.tags.includes("Savings Transfer"))).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let piggyDeposited = fmt(mData.items.filter(i => !i.isIncome && i.done && (i.piggyType === 'deposit' || i.tags.includes("Piggy Bank") || i.tags.includes("Savings") || i.tags.includes("Savings Transfer"))).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
     let piggyPct = totalMonthlyPiggyPlan > 0 ? Math.min(100, (piggyDeposited / totalMonthlyPiggyPlan) * 100) : (state.piggyBanks.length > 0 ? 100 : 0);
 
     // --- Circle 3: Long term plans done rate ---
@@ -821,8 +821,14 @@ function renderExtras() {
             ${p.isEditing ? `
                 <div style="display:flex; flex-direction:column; gap:8px; width:100%;">
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                        <input type="text" id="piggyName-${p.id}" value="${p.name}" placeholder="Vault Name" style="flex-grow:1; min-width: 120px;">
+                        <input type="text" id="piggyName-${p.id}" value="${escapeHtml(p.name)}" placeholder="Vault Name" style="flex-grow:1; min-width: 120px;">
                         <input type="color" id="piggyColor-${p.id}" value="${p.color}" style="padding:0; width:30px; height:30px; cursor:pointer; border:none; background:transparent;">
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <input type="text" id="piggyTag-${p.id}" value="${escapeHtml(p.tag || '')}" placeholder="Tag for Spend/Deposit (auto-created if new)" list="piggyTagList-${p.id}" style="flex-grow:1; min-width:140px;">
+                        <datalist id="piggyTagList-${p.id}">
+                            ${(state.tags || []).map(t => `<option value="${escapeHtml(t)}"></option>`).join('')}
+                        </datalist>
                     </div>
                     <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                         <input type="number" class="num-input" id="piggyPlan-${p.id}" value="${p.monthlyPlan || ''}" placeholder="Plan ₾/mo" style="width:90px;" oninput="calcPiggyGoalEdit('${p.id}')">
@@ -834,14 +840,16 @@ function renderExtras() {
                 </div>
             ` : `
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                    <div style="flex-grow:1; min-width: 80px;">
-                        <strong style="font-size:1.15em;">${p.name}</strong>
+                    <div style="flex-grow:1; min-width: 80px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                        <strong style="font-size:1.15em;">${escapeHtml(p.name)}</strong>
+                        ${p.tag ? `<span class="tag-badge" style="font-size:0.75em; padding:2px 7px;">${escapeHtml(p.tag)}</span>` : ''}
                     </div>
                     <div style="display:flex; align-items:center; gap:12px; margin-left:auto;">
                         <div style="font-size:1.35em; font-weight:bold; color:var(--accent); white-space:nowrap;">${fmt(p.balance)}₾</div>
-                        <div style="display:flex; gap:4px; align-items:center;">
+                        <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
                             <input type="text" class="num-input" id="piggyVal-${p.id}" placeholder="₾" style="width:65px;">
                             <button class="btn-secondary" style="background:#2196f3; color:white; font-weight:bold;" onclick="spendFromPiggy('${p.id}')">🛒 Spend</button>
+                            <button class="btn-secondary" style="background:rgba(76,175,80,0.2); border:1px solid var(--accent); color:var(--text); font-weight:bold;" onclick="openDepositModal(null, '${p.id}')">🏦 Deposit</button>
                             <button onclick="updatePiggy('${p.id}', 1)">+</button>
                             <button class="btn-danger" onclick="updatePiggy('${p.id}', -1)">-</button>
                             <button class="btn-secondary" style="margin-left:2px;" onclick="togglePiggyEdit('${p.id}')">✏️</button>
@@ -903,21 +911,24 @@ function confirmPiggySpend() {
 
     let itemsArr = state.years[targetYear][targetMonth].items;
 
-    if (!state.tags.includes("Savings Transfer")) state.tags.push("Savings Transfer");
-    if (!state.tags.includes("Piggy Purchase")) state.tags.push("Piggy Purchase");
-    if (!state.tags.includes("Piggy Bank")) state.tags.push("Piggy Bank");
+    let piggyTag = b.tag ? ensureTagExists(b.tag) : '';
+    b.tag = piggyTag;
+    let itemTags = piggyTag ? [piggyTag] : [];
 
-    let existingExp = itemsArr.find(i => !i.isIncome && i.name === b.name && (i.tags.includes("Piggy Purchase") || i.tags.includes("Piggy Bank")));
+    let existingExp = itemsArr.find(i => !i.isIncome && i.name === b.name && (i.piggyType === 'spend' || (!i.piggyType && (i.tags.includes("Piggy Purchase") || i.tags.includes("Piggy Bank")))));
 
     if (existingExp) {
         existingExp.subItems.push({ name: itemName, cost: cost });
         existingExp.cost = fmt(existingExp.cost + cost);
+        existingExp.tags = [...itemTags];
+        existingExp.piggyType = 'spend';
         logHistory(existingExp.id, existingExp.name, 'EDIT', `Added sub-item: ${itemName} (${cost}₾)`);
     } else {
         let newExp = {
             id: Date.now().toString() + "E", name: b.name,
-            cost: cost, qty: 1, tags: ["Piggy Purchase", "Piggy Bank"], color: b.color,
+            cost: cost, qty: 1, tags: [...itemTags], color: b.color,
             done: true, isEditing: false, isIncome: false, currency: 'GEL',
+            piggyType: 'spend',
             subItems: [{ name: itemName, cost: cost }]
         };
         itemsArr.push(newExp);
@@ -925,15 +936,19 @@ function confirmPiggySpend() {
     }
 
     let incName = `Transfer from ${b.name}`;
-    let existingInc = itemsArr.find(i => i.isIncome && i.name === incName && i.tags.includes("Savings Transfer"));
+    let existingInc = itemsArr.find(i => i.isIncome && (i.piggyType === 'spend_transfer' && i.name === incName || i.name === incName));
 
     if (existingInc) {
         existingInc.cost = fmt(existingInc.cost + cost);
+        existingInc.tags = [...itemTags];
+        existingInc.piggyType = 'spend_transfer';
     } else {
         let newInc = {
             id: Date.now().toString() + "I", name: incName,
-            cost: cost, qty: 1, tags: ["Savings Transfer"], color: b.color,
-            done: true, isEditing: false, isIncome: true, currency: 'GEL', subItems: []
+            cost: cost, qty: 1, tags: [...itemTags], color: b.color,
+            done: true, isEditing: false, isIncome: true, currency: 'GEL',
+            piggyType: 'spend_transfer',
+            subItems: []
         };
         itemsArr.push(newInc);
     }
@@ -1014,7 +1029,7 @@ function quickCreatePiggy() {
     let n = document.getElementById('quickPiggyName').value.trim();
     if (!n) return;
     let newId = Date.now().toString();
-    state.piggyBanks.push({ id: newId, name: n, balance: 0, monthlyPlan: null, color: selectedColor, isEditing: false });
+    state.piggyBanks.push({ id: newId, name: n, balance: 0, monthlyPlan: null, color: selectedColor, tag: '', isEditing: false });
     logHistory(newId, n, 'ADD', `Created Piggy Bank`);
     renderExtras(); autoSave();
     document.getElementById('quickPiggyName').value = '';
@@ -1045,18 +1060,19 @@ function confirmPiggyDeposit() {
     if (!state.years[currentYear]) generateYear(currentYear);
     let itemsArr = state.years[currentYear][targetMonth].items;
 
-    if (!state.tags.includes("Savings")) state.tags.push("Savings");
-    if (!state.tags.includes("Piggy Bank")) state.tags.push("Piggy Bank");
-    if (!state.tags.includes("Piggy Deposit")) state.tags.push("Piggy Deposit");
+    let piggyTag = b.tag ? ensureTagExists(b.tag) : '';
+    b.tag = piggyTag;
+    let itemTags = piggyTag ? [piggyTag] : [];
 
-    let expName = `Deposit to ${b.name}`;
-    let existingExp = itemsArr.find(i => !i.isIncome && i.name === expName && (i.tags.includes("Piggy Bank") || i.tags.includes("Piggy Deposit")));
+    let expName = b.name;
+    let existingExp = itemsArr.find(i => !i.isIncome && i.name === expName && i.piggyType === 'deposit');
     let subNote = note || `Deposit (${new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })})`;
 
     if (existingExp) {
         if (!existingExp.subItems) existingExp.subItems = [];
         existingExp.subItems.push({ name: subNote, cost: amount });
         existingExp.cost = fmt(existingExp.cost + amount);
+        existingExp.tags = [...itemTags];
         logHistory(existingExp.id, existingExp.name, 'EDIT', `Added deposit sub-item: ${subNote} (${amount}₾)`);
     } else {
         let newExp = {
@@ -1064,12 +1080,13 @@ function confirmPiggyDeposit() {
             name: expName,
             cost: amount,
             qty: 1,
-            tags: ["Savings", "Piggy Bank", "Piggy Deposit"],
+            tags: [...itemTags],
             color: b.color || selectedColor,
             done: true,
             isEditing: false,
             isIncome: false,
             currency: 'GEL',
+            piggyType: 'deposit',
             subItems: [{ name: subNote, cost: amount }]
         };
         itemsArr.push(newExp);
@@ -1106,6 +1123,7 @@ function addPiggy() {
             targetMonths: pMonths,
             targetGoal: pGoal,
             color: selectedColor,
+            tag: '',
             isEditing: false
         });
         logHistory(newId, n, 'ADD', `Created Piggy Bank`);
@@ -1115,7 +1133,25 @@ function addPiggy() {
         renderExtras(); autoSave();
     }
 }
-function togglePiggyEdit(id) { state.piggyBanks.find(p => p.id === id).isEditing = true; renderExtras(); }
+function ensureTagExists(tagName) {
+    let t = (tagName || '').trim();
+    if (!t) return '';
+    if (!state.tags) state.tags = [];
+    let existing = state.tags.find(x => x.toLowerCase() === t.toLowerCase());
+    if (existing) return existing;
+    state.tags.push(t);
+    state.tags.sort((a, b) => a.localeCompare(b));
+    updateTagSelects();
+    return t;
+}
+
+function togglePiggyEdit(id) {
+    let b = state.piggyBanks.find(p => p.id === id);
+    if (b) {
+        b.isEditing = !b.isEditing;
+        renderExtras();
+    }
+}
 function calcPiggyGoalEdit(id) {
     let pEl = document.getElementById(`piggyPlan-${id}`);
     let mEl = document.getElementById(`piggyMonths-${id}`);
@@ -1141,8 +1177,11 @@ function savePiggy(id) {
     b.targetMonths = mv !== "" ? parseInt(mv) : null;
     b.targetGoal = gv !== "" ? parseFloat(gv) : (b.monthlyPlan && b.targetMonths ? b.monthlyPlan * b.targetMonths : null);
     b.color = document.getElementById(`piggyColor-${id}`).value;
+    let tagInputEl = document.getElementById(`piggyTag-${id}`);
+    let rawTag = tagInputEl ? tagInputEl.value.trim() : '';
+    b.tag = rawTag ? ensureTagExists(rawTag) : '';
     b.isEditing = false;
-    logHistory(id, b.name, 'EDIT', `Updated Vault Settings (Goal: ${b.monthlyPlan || 0}₾/mo for ${b.targetMonths || '?'} mos)`);
+    logHistory(id, b.name, 'EDIT', `Updated Vault Settings (Goal: ${b.monthlyPlan || 0}₾/mo for ${b.targetMonths || '?'} mos${b.tag ? `, Tag: ${b.tag}` : ''})`);
     renderExtras(); autoSave();
 }
 function updatePiggy(id, mult) {
@@ -1640,7 +1679,12 @@ function addSubItem(itemId) {
 
         logHistory(itemId, item.name, 'EDIT', `Added split sub-item: ${n} (${c})`);
         renderPageItems();
+        let nextSubName = document.getElementById(`subName-${itemId}`);
+        if (nextSubName) nextSubName.focus();
         autoSave();
+    } else {
+        let subNameEl = document.getElementById(`subName-${itemId}`);
+        if (subNameEl) subNameEl.focus();
     }
 }
 
@@ -1728,7 +1772,7 @@ function renderPageItems() {
                     return `
             <div class="page-item-card" id="page-item-${item.id}" style="border-left-color: ${item.color}; display:flex; flex-direction:column; gap:12px; cursor:default;" 
                  onclick="event.stopPropagation();"
-                 onkeydown="if(event.key==='Enter' && event.target.tagName !== 'BUTTON' && !event.target.id.includes('subName') && !event.target.id.includes('subCost')) { saveEditItem('${item.id}'); event.preventDefault(); }">
+                 onkeydown="if(event.key==='Enter' && event.target.tagName !== 'BUTTON' && !event.target.id.includes('subName') && !event.target.id.includes('subCost') && !event.target.id.includes('editTagSearch')) { saveEditItem('${item.id}'); event.preventDefault(); }">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap: wrap; gap: 5px;">
                     <select id="editType-${item.id}" style="font-weight:bold; width: 120px;">
                         <option value="expense" ${!item.isIncome ? 'selected' : ''}>➖ Expense</option>
@@ -1795,15 +1839,19 @@ function renderPageItems() {
                     </div>
                 </div>
                 
-                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; background: var(--bg); padding: 15px; border-radius: 6px; border: 1px solid var(--border); max-height: 150px; overflow-y: auto;" id="editTagsGroup-${item.id}">
-                    ${state.tags.map(t => {
-                        let isSel = item.tags.includes(t);
-                        return `
-                        <label style="cursor:pointer; margin:0;">
-                            <input type="checkbox" value="${t}" class="edit-tag-cb-${item.id}" ${isSel ? 'checked' : ''} style="display:none;" onchange="this.nextElementSibling.style.opacity = this.checked ? 1 : 0.4">
-                            <span class="tag-badge" style="opacity: ${isSel ? 1 : 0.4}; display:inline-block; padding: 6px 10px; font-size:0.9em;">${t}</span>
-                        </label>`;
-                    }).join('')}
+                <div style="display:flex; flex-direction:column; gap:6px; margin-top:10px;">
+                    <input type="text" class="tag-search-input" id="editTagSearch-${item.id}" placeholder="🔍 Search tags..." oninput="filterEditTags('${item.id}')" onkeydown="if(event.key==='Enter') { event.stopPropagation(); event.preventDefault(); }">
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; background: var(--bg); padding: 15px; border-radius: 6px; border: 1px solid var(--border); max-height: 150px; overflow-y: auto;" id="editTagsGroup-${item.id}">
+                        ${state.tags.map(t => {
+                            let isSel = item.tags.includes(t);
+                            return `
+                            <label class="edit-tag-label-${item.id}" style="cursor:pointer; margin:0;">
+                                <input type="checkbox" value="${escapeHtml(t)}" class="edit-tag-cb-${item.id}" ${isSel ? 'checked' : ''} style="display:none;" onchange="this.nextElementSibling.style.opacity = this.checked ? 1 : 0.4">
+                                <span class="tag-badge" style="opacity: ${isSel ? 1 : 0.4}; display:inline-block; padding: 6px 10px; font-size:0.9em;">${escapeHtml(t)}</span>
+                            </label>`;
+                        }).join('')}
+                        <span id="editTagNoMatch-${item.id}" style="display:none; color:#aaa; font-size:0.9em;"></span>
+                    </div>
                 </div>
                 
                 <div style="display:flex; align-items:center; gap:10px; margin-top:10px; border-top: 1px dashed var(--border); padding-top: 10px;">
@@ -1865,6 +1913,31 @@ function renderPageItems() {
     `;
             renderMonthTagBudgets();
         }
+
+function filterEditTags(itemId) {
+    let input = document.getElementById(`editTagSearch-${itemId}`);
+    let group = document.getElementById(`editTagsGroup-${itemId}`);
+    if (!input || !group) return;
+    let query = input.value.trim().toLowerCase();
+    let labels = group.querySelectorAll(`.edit-tag-label-${itemId}`);
+    let visibleCount = 0;
+    labels.forEach(lbl => {
+        let cb = lbl.querySelector('input[type="checkbox"]');
+        let tagName = cb ? cb.value.toLowerCase() : '';
+        let match = !query || tagName.includes(query);
+        lbl.style.display = match ? '' : 'none';
+        if (match) visibleCount++;
+    });
+    let noMatchEl = document.getElementById(`editTagNoMatch-${itemId}`);
+    if (noMatchEl) {
+        if (visibleCount === 0 && query) {
+            noMatchEl.textContent = `No tags match "${input.value.trim()}"`;
+            noMatchEl.style.display = 'inline';
+        } else {
+            noMatchEl.style.display = 'none';
+        }
+    }
+}
 
 function toggleEditItem(id) { let item = getActiveItemsArray().find(i => i.id === id); if (item) { item.isEditing = !item.isEditing; renderPageItems(); } }
 
@@ -2479,7 +2552,7 @@ function startMergeProcess(importedData) {
         let imp = impPig[id];
         let loc = localPig[id];
         if (!loc) { mergeConflicts.push({ id, type: 'pig_new', imp, choice: 'import', title: `New Piggy Bank` }); }
-        else if (loc.name !== imp.name || loc.balance !== imp.balance || loc.monthlyPlan !== imp.monthlyPlan) {
+        else if (loc.name !== imp.name || loc.balance !== imp.balance || loc.monthlyPlan !== imp.monthlyPlan || (loc.tag || '') !== (imp.tag || '')) {
             mergeConflicts.push({ id, type: 'pig_mod', loc, imp, choice: 'import', title: `Modified Piggy Bank` });
         }
     });
