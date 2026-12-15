@@ -538,6 +538,44 @@ function updateTypePlaceholder() {
 }
 
 
+function openCurrentFinancialMonth() {
+    let fDate = getFinancialDate();
+    if (currentYear !== fDate.year) {
+        currentYear = fDate.year;
+        let yd = document.getElementById('yearDisplay');
+        if (yd) yd.innerText = currentYear;
+        if (!state.years[currentYear]) generateYear(currentYear);
+        renderBoard();
+    }
+    openMonthPage(months[fDate.monthIdx]);
+}
+
+function toggleTopStatsChart() {
+    if (!state.settings) state.settings = {};
+    state.settings.hideTopChart = !state.settings.hideTopChart;
+    renderTopStats();
+    autoSave();
+}
+
+function getFinancialCycleInfo(fDate) {
+    let sysDate = new Date();
+    let todayMidnight = new Date(sysDate.getFullYear(), sysDate.getMonth(), sysDate.getDate());
+    let fmtShort = (d) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    if (state.settings && state.settings.enableSalaryDate) {
+        let rawDay = parseInt(state.settings.salaryDate) || 10;
+        let daysInCur = new Date(fDate.year, fDate.monthIdx + 1, 0).getDate();
+        let daysInNext = new Date(fDate.year, fDate.monthIdx + 2, 0).getDate();
+        let cycleStart = new Date(fDate.year, fDate.monthIdx, Math.min(rawDay, daysInCur));
+        let nextPayday = new Date(fDate.year, fDate.monthIdx + 1, Math.min(rawDay, daysInNext));
+        let cycleEnd = new Date(nextPayday.getTime() - 86400000);
+        let daysLeft = Math.max(1, Math.ceil((nextPayday - todayMidnight) / 86400000));
+        return { daysLeft, label: `${fmtShort(cycleStart)} – ${fmtShort(cycleEnd)} · ${daysLeft}d left` };
+    }
+    let cycleEnd = new Date(fDate.year, fDate.monthIdx + 1, 0);
+    let daysLeft = Math.max(1, cycleEnd.getDate() - sysDate.getDate() + 1);
+    return { daysLeft, label: `${months[fDate.monthIdx].slice(0, 3)} 1–${cycleEnd.getDate()} · ${daysLeft}d left` };
+}
+
 function renderTopStats() {
     let container = document.getElementById('topStatsCircles');
     if (!container) return;
@@ -545,124 +583,258 @@ function renderTopStats() {
     let fDate = getFinancialDate();
     let currentM = months[fDate.monthIdx];
     let currentY = fDate.year;
+    let cycleInfo = getFinancialCycleInfo(fDate);
 
-    // Update Header title
     let titleEl = document.getElementById('topStatsHeaderTitle');
     if (titleEl) {
-        titleEl.innerText = `Financial Pulse · ${currentM} ${currentY}`;
+        titleEl.innerText = `Financial Cockpit · ${currentM} ${currentY}`;
+    }
+
+    let metaEl = document.getElementById('topStatsHeaderMeta');
+    if (metaEl) {
+        let isHidden = !!(state.settings && state.settings.hideTopChart);
+        metaEl.innerHTML = `
+            <span class="cycle-pill">📅 ${cycleInfo.label}</span>
+            <button type="button" class="btn-secondary cockpit-toggle-btn" onclick="toggleTopStatsChart()">${isHidden ? '📈 Show Chart' : '📉 Hide Chart'}</button>
+        `;
     }
 
     if (!state.years[currentY]) generateYear(currentY);
     let mData = state.years[currentY][currentM] || { salary: null, items: [] };
-    let sal = mData.salary !== null ? mData.salary : (state.years[currentY].yearlySalary || 2000);
+    let sal = mData.salary !== null ? mData.salary : (state.years[currentY].yearlySalary ?? 2000);
 
-    // --- Circle 1: Real cash remaining right now from salary in this month ---
-    let incsDone = mData.items.filter(i => i.isIncome && i.done);
-    let expsDone = mData.items.filter(i => !i.isIncome && i.done);
-    let actualExtraInc = incsDone.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
-    let actualSpent = expsDone.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
-    let actualRemaining = fmt(sal + actualExtraInc - actualSpent);
-
+    // --- 1. Cash & Safe-to-Spend ---
+    let allIncs = mData.items.filter(i => i.isIncome);
     let allExps = mData.items.filter(i => !i.isIncome);
-    let plannedSpent = allExps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0);
+    let actualExtraInc = fmt(allIncs.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let plannedExtraInc = fmt(allIncs.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let actualSpent = fmt(allExps.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let plannedSpent = fmt(allExps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+    let pendingBills = allExps.filter(i => !i.done);
+    let unpaidExpenses = fmt(pendingBills.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
 
-    let cashPct = sal > 0 ? Math.max(0, Math.min(100, (actualRemaining / sal) * 100)) : (actualRemaining >= 0 ? 100 : 0);
-    let cashIsPositive = actualRemaining >= 0;
+    let actualRemaining = fmt(sal + actualExtraInc - actualSpent);
+    let projectedRemaining = fmt(sal + plannedExtraInc - plannedSpent);
+    let safeDaily = projectedRemaining > 0 ? fmt(projectedRemaining / cycleInfo.daysLeft) : 0;
 
-    // --- Circle 2: Piggy bank planned investments in that month ---
-    let totalMonthlyPiggyPlan = fmt(state.piggyBanks.reduce((s, p) => s + (p.monthlyPlan || 0), 0));
-    let piggyDeposited = fmt(mData.items.filter(i => !i.isIncome && i.done && (i.piggyType === 'deposit' || i.tags.includes("Piggy Bank") || i.tags.includes("Savings") || i.tags.includes("Savings Transfer"))).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
-    let piggyPct = totalMonthlyPiggyPlan > 0 ? Math.min(100, (piggyDeposited / totalMonthlyPiggyPlan) * 100) : (state.piggyBanks.length > 0 ? 100 : 0);
+    let scaleBase = Math.max(sal + Math.max(actualExtraInc, plannedExtraInc), actualSpent + unpaidExpenses, 1);
+    let spentSegPct = Math.min(100, (actualSpent / scaleBase) * 100);
+    let pendingSegPct = Math.min(100 - spentSegPct, (unpaidExpenses / scaleBase) * 100);
+    let safeSegPct = Math.max(0, 100 - spentSegPct - pendingSegPct);
+    let projClass = projectedRemaining > 0 ? 'pos' : (projectedRemaining === 0 ? 'neutral' : 'neg');
 
-    // --- Circle 3: Long term plans done rate ---
+    // --- 2. Spending Velocity & Top Categories ---
+    let tagTotals = {};
+    let fullTagSpend = {};
+    allExps.forEach(i => {
+        let costGEL = toGEL(i.cost * i.qty, i.currency);
+        if (i.tags && i.tags.length > 0) {
+            let split = costGEL / i.tags.length;
+            i.tags.forEach(t => {
+                tagTotals[t] = (tagTotals[t] || 0) + split;
+                fullTagSpend[t] = (fullTagSpend[t] || 0) + costGEL;
+            });
+        } else {
+            tagTotals['Untagged'] = (tagTotals['Untagged'] || 0) + costGEL;
+            fullTagSpend['Untagged'] = (fullTagSpend['Untagged'] || 0) + costGEL;
+        }
+    });
+
+    let sortedTags = Object.entries(tagTotals).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    let topSegments = [];
+    sortedTags.slice(0, 4).forEach(([t, v], idx) => {
+        let tIdx = (state.tags || []).indexOf(t);
+        let col = t === 'Untagged' ? '#888888' : (presetColors[(tIdx >= 0 ? tIdx : idx) % presetColors.length] || '#3b82f6');
+        topSegments.push({ name: t, val: v, color: col });
+    });
+    if (sortedTags.length > 4) {
+        let otherVal = sortedTags.slice(4).reduce((s, [, v]) => s + v, 0);
+        topSegments.push({ name: 'Other', val: otherVal, color: '#78909c' });
+    }
+    let totalTagSum = Math.max(sortedTags.reduce((s, [, v]) => s + v, 0), 1);
+
+    let budgetPillHtml = `<span class="cockpit-pill info">${plannedSpent > 0 ? Math.round((actualSpent / plannedSpent) * 100) : 0}% paid</span>`;
+    if (state.settings && state.settings.enableTagBudgets && state.settings.tagBudgets) {
+        let budgets = state.settings.tagBudgets;
+        let overCount = 0;
+        let warnCount = 0;
+        Object.keys(budgets).forEach(t => {
+            let lim = budgets[t] || 0;
+            if (lim <= 0) return;
+            let sp = fullTagSpend[t] || 0;
+            if (sp > lim) overCount++;
+            else if ((sp / lim) >= 0.8) warnCount++;
+        });
+        if (overCount > 0) budgetPillHtml = `<span class="cockpit-pill neg">⚠ ${overCount} over limit</span>`;
+        else if (warnCount > 0) budgetPillHtml = `<span class="cockpit-pill warn">⚡ ${warnCount} near limit</span>`;
+        else if (Object.values(budgets).some(v => v > 0)) budgetPillHtml = `<span class="cockpit-pill pos">✓ Within limits</span>`;
+    }
+
+    let tagBarHtml = topSegments.length > 0
+        ? topSegments.map(seg => `<div class="cockpit-bar-seg" style="width:${(seg.val / totalTagSum) * 100}%; background:${seg.color};" title="${escapeHtml(seg.name)}: ${fmt(seg.val)}₾ (${Math.round((seg.val / totalTagSum) * 100)}%)"></div>`).join('')
+        : `<div class="cockpit-bar-seg" style="width:100%; background:rgba(128,128,128,0.2);"></div>`;
+
+    let tagLegendHtml = topSegments.length > 0
+        ? topSegments.slice(0, 3).map(seg => `<span class="cockpit-legend-item"><span class="cockpit-dot" style="background:${seg.color};"></span>${escapeHtml(seg.name)} ${Math.round((seg.val / totalTagSum) * 100)}%</span>`).join('')
+        : `<span class="cockpit-sub-val">No expenses logged in ${currentM} yet</span>`;
+
+    // --- 3. Savings Vaults & Net Worth Pulse ---
+    let piggies = state.piggyBanks || [];
+    let totalVaultBal = fmt(piggies.reduce((s, p) => s + (p.balance || 0), 0));
+    let totalMonthlyPiggyPlan = fmt(piggies.reduce((s, p) => s + (p.monthlyPlan || 0), 0));
+    let piggyDeposited = fmt(allExps.filter(i => i.done && (i.piggyType === 'deposit' || i.tags.includes("Piggy Bank") || i.tags.includes("Savings") || i.tags.includes("Savings Transfer"))).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+
+    let activeLoans = (state.loans || []).filter(l => !l.isPaidOut);
+    let activeDebt = fmt(activeLoans.reduce((s, l) => s + (l.amount || 0), 0));
+    let netWorth = fmt(totalVaultBal - activeDebt);
+
+    let vaultPillHtml = activeDebt > 0
+        ? `<span class="cockpit-pill ${netWorth >= 0 ? 'pos' : 'neg'}">Net ${netWorth >= 0 ? '+' : ''}${netWorth}₾</span>`
+        : `<span class="cockpit-pill info">${piggies.length} vault${piggies.length !== 1 ? 's' : ''}</span>`;
+
+    let topVaultsHtml = piggies.length > 0
+        ? `<div class="cockpit-vault-list">${piggies.slice(0, 2).map(p => {
+            let goal = p.targetGoal || ((p.monthlyPlan || 0) * (p.targetMonths || 1));
+            let pct = goal > 0 ? Math.min(100, Math.round((p.balance / goal) * 100)) : (p.balance > 0 ? 100 : 0);
+            return `
+            <div class="cockpit-vault-row">
+                <div class="cockpit-vault-row-top">
+                    <span>${escapeHtml(p.name)}</span>
+                    <strong>${fmt(p.balance)}₾${goal > 0 ? ` / ${fmt(goal)}₾` : ''}</strong>
+                </div>
+                <div class="cockpit-mini-bar"><div class="cockpit-mini-fill" style="width:${pct}%; background:${p.color || 'var(--accent)'};"></div></div>
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="cockpit-sub-val">No piggy banks created yet</div>`;
+
+    // --- 4. Commitments: Unpaid Bills + Long-Term + Subscriptions ---
     let lt = state.longTerm || { items: [] };
     let ltExps = (lt.items || []).filter(i => !i.isIncome);
     let totalLTCost = fmt(ltExps.reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
     let doneLTCost = fmt(ltExps.filter(i => i.done).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
-    let ltDoneCount = ltExps.filter(i => i.done).length;
-    let ltTotalCount = ltExps.length;
-    let ltDoneRate = totalLTCost > 0 ? Math.round((doneLTCost / totalLTCost) * 100) : (ltTotalCount > 0 ? Math.round((ltDoneCount / ltTotalCount) * 100) : 100);
+    let ltDoneRate = totalLTCost > 0 ? Math.round((doneLTCost / totalLTCost) * 100) : (ltExps.length > 0 ? Math.round((ltExps.filter(i => i.done).length / ltExps.length) * 100) : 100);
 
-    // SVG Circle parameters: r=50, C = 2 * PI * 50 ≈ 314.16
-    const C = 314.16;
-    const makeSvgCircle = (pct, gradId, gradColors, centerVal, centerSub) => {
-        let clamped = Math.max(0, Math.min(100, Math.abs(pct)));
-        let offset = C - (clamped / 100) * C;
-        return `
-        <div class="hero-circle-svg-wrapper">
-            <svg width="130" height="130" viewBox="0 0 130 130">
-                <defs>
-                    <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
-                        <stop offset="0%" stop-color="${gradColors[0]}" />
-                        <stop offset="100%" stop-color="${gradColors[1]}" />
-                    </linearGradient>
-                </defs>
-                <circle cx="65" cy="65" r="50" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="10" />
-                <circle cx="65" cy="65" r="50" fill="none" stroke="url(#${gradId})" stroke-width="10"
-                    stroke-linecap="round"
-                    stroke-dasharray="${C}"
-                    stroke-dashoffset="${offset}"
-                    transform="rotate(-90 65 65)"
-                    style="transition: stroke-dashoffset 0.6s ease;" />
-            </svg>
-            <div class="hero-circle-center-text">
-                <span class="hero-circle-val">${centerVal}</span>
-                <span class="hero-circle-sub">${centerSub}</span>
-            </div>
-        </div>`;
-    };
+    let activeSubs = (state.subscriptions || []).filter(s => s.active);
+    let subMonthlyTotal = fmt(activeSubs.reduce((s, sub) => s + toGEL(sub.cost || 0, sub.currency), 0));
+    let subRowHtml = (state.settings && state.settings.enableSubscriptions)
+        ? `<div class="cockpit-sub-link" onclick="event.stopPropagation(); openSubscriptionsModal();"><span>🔄 Subscriptions (${activeSubs.length})</span><strong>${subMonthlyTotal}₾/mo</strong></div>`
+        : (pendingBills.length > 0
+            ? `<div class="cockpit-sub-val">Next due: <strong>${escapeHtml(pendingBills[0].name)}</strong> (${fmtCurr(pendingBills[0].cost * pendingBills[0].qty, pendingBills[0].currency)})</div>`
+            : `<div class="cockpit-sub-val">Nothing pending in ${currentM}</div>`);
 
-    // Circle 1: Cash Remaining
-    let grad1Colors = cashIsPositive ? ['#34d399', '#059669'] : ['#f87171', '#dc2626'];
-    let circle1Svg = makeSvgCircle(cashPct, 'gradCash', grad1Colors, `${actualRemaining}₾`, cashIsPositive ? `${cashPct.toFixed(0)}% Left` : 'Over Budget');
-
-    // Circle 2: Piggy Bank Investments
-    let grad2Colors = ['#38bdf8', '#2563eb'];
-    let circle2Svg = makeSvgCircle(piggyPct > 0 ? piggyPct : 100, 'gradPiggy', grad2Colors, `${totalMonthlyPiggyPlan}₾`, totalMonthlyPiggyPlan > 0 ? (piggyDeposited > 0 ? `${piggyDeposited}₾ Saved` : 'Goal / Mo') : 'No Vaults');
-
-    // Circle 3: Long Term Done Rate
-    let grad3Colors = ['#c084fc', '#9333ea'];
-    let circle3Svg = makeSvgCircle(ltDoneRate, 'gradLT', grad3Colors, `${ltDoneRate}%`, `${doneLTCost}₾ / ${totalLTCost}₾`);
-
+    container.className = 'top-stats-cockpit-grid';
     container.innerHTML = `
-    <!-- Card 1: Real Remaining Cash -->
-    <div class="top-stat-hero-card" style="border-top: 4px solid ${cashIsPositive ? '#10b981' : '#ef4444'};">
-        <div class="hero-card-title">
-            <span>💵</span>
-            <span>Real Remaining Cash</span>
+    <!-- Card 1: Cash & Safe-to-Spend -->
+    <div class="cockpit-card" style="border-top: 3px solid ${projectedRemaining >= 0 ? '#10b981' : '#ef4444'};" onclick="openCurrentFinancialMonth()" title="Open ${currentM} ${currentY}">
+        <div class="cockpit-card-top">
+            <span class="cockpit-card-label">💵 Cash & Safe-to-Spend</span>
+            <span class="cockpit-pill ${projClass}">Proj: ${projectedRemaining >= 0 ? '+' : ''}${projectedRemaining}₾</span>
         </div>
-        ${circle1Svg}
-        <div class="hero-card-desc">
-            From <strong>${sal}₾</strong> salary in ${currentM}
-            <div style="font-size:0.9em; color:#aaa; margin-top:2px;">Spent: <strong>${actualSpent}₾</strong> · Planned: ${plannedSpent}₾</div>
+        <div class="cockpit-main-row">
+            <span class="cockpit-main-val" style="color:${actualRemaining >= 0 ? '#10b981' : '#ef4444'};">${actualRemaining}₾</span>
+            <span class="cockpit-sub-val">${projectedRemaining > 0 ? `~${safeDaily}₾/day safe` : 'Tight budget'}</span>
         </div>
-    </div>
-
-    <!-- Card 2: Piggy Bank Planned Investments -->
-    <div class="top-stat-hero-card" style="border-top: 4px solid #3b82f6;">
-        <div class="hero-card-title">
-            <span>🐖</span>
-            <span>Piggy Planned Investments</span>
+        <div class="cockpit-stacked-bar" title="Spent: ${actualSpent}₾ · Unpaid Bills: ${unpaidExpenses}₾ · Safe Left: ${Math.max(0, projectedRemaining)}₾">
+            <div class="cockpit-bar-seg" style="width:${spentSegPct}%; background:#ef4444;"></div>
+            <div class="cockpit-bar-seg" style="width:${pendingSegPct}%; background:#f59e0b;"></div>
+            <div class="cockpit-bar-seg" style="width:${safeSegPct}%; background:#10b981;"></div>
         </div>
-        ${circle2Svg}
-        <div class="hero-card-desc">
-            ${totalMonthlyPiggyPlan > 0 ? `Target: <strong>${totalMonthlyPiggyPlan}₾/mo</strong> across ${state.piggyBanks.length} vaults` : `No active monthly goals set in vaults`}
-            <div style="font-size:0.9em; color:#aaa; margin-top:2px;">Deposited this month: <strong>${piggyDeposited}₾</strong></div>
+        <div class="cockpit-legend">
+            <span class="cockpit-legend-item"><span class="cockpit-dot" style="background:#ef4444;"></span>Paid ${actualSpent}₾</span>
+            <span class="cockpit-legend-item"><span class="cockpit-dot" style="background:#f59e0b;"></span>Due ${unpaidExpenses}₾</span>
+            <span class="cockpit-legend-item"><span class="cockpit-dot" style="background:#10b981;"></span>Base ${fmt(sal)}₾</span>
         </div>
     </div>
 
-    <!-- Card 3: Long Term Plans Done Rate -->
-    <div class="top-stat-hero-card" style="border-top: 4px solid #a855f7;">
-        <div class="hero-card-title">
-            <span>🎯</span>
-            <span>Long Term Done Rate</span>
+    <!-- Card 2: Spending Velocity & Top Categories -->
+    <div class="cockpit-card" style="border-top: 3px solid #3b82f6;" onclick="openAnalyticsPage()" title="Open Analytics">
+        <div class="cockpit-card-top">
+            <span class="cockpit-card-label">📊 Spending & Tags</span>
+            ${budgetPillHtml}
         </div>
-        ${circle3Svg}
-        <div class="hero-card-desc">
-            <strong>${ltDoneCount} of ${ltTotalCount}</strong> items paid & finished
-            <div style="font-size:0.9em; color:#aaa; margin-top:2px;">Completed: <strong>${doneLTCost}₾</strong> of ${totalLTCost}₾ total</div>
+        <div class="cockpit-main-row">
+            <span class="cockpit-main-val">${actualSpent}₾</span>
+            <span class="cockpit-sub-val">of ${plannedSpent}₾ planned</span>
         </div>
+        <div class="cockpit-stacked-bar">${tagBarHtml}</div>
+        <div class="cockpit-legend">${tagLegendHtml}</div>
+    </div>
+
+    <!-- Card 3: Vaults & Net Worth Pulse -->
+    <div class="cockpit-card" style="border-top: 3px solid #0ea5e9;" onclick="document.getElementById('piggyBox')?.scrollIntoView({behavior:'smooth'})" title="Jump to Piggy Banks">
+        <div class="cockpit-card-top">
+            <span class="cockpit-card-label">🏦 Vaults & Net Worth</span>
+            ${vaultPillHtml}
+        </div>
+        <div class="cockpit-main-row">
+            <span class="cockpit-main-val">${totalVaultBal}₾</span>
+            <span class="cockpit-sub-val">Saved mo: ${piggyDeposited}₾${totalMonthlyPiggyPlan > 0 ? `/${totalMonthlyPiggyPlan}₾` : ''}</span>
+        </div>
+        ${topVaultsHtml}
+        ${activeDebt > 0 ? `<div class="cockpit-sub-val" style="color:#f59e0b; opacity:1;">💳 Active Debt: ${activeDebt}₾ (${activeLoans.length})</div>` : ''}
+    </div>
+
+    <!-- Card 4: Commitments, Unpaid Bills & Long-Term -->
+    <div class="cockpit-card" style="border-top: 3px solid #a855f7;" onclick="openCurrentFinancialMonth()" title="Open ${currentM} ${currentY}">
+        <div class="cockpit-card-top">
+            <span class="cockpit-card-label">📌 Bills & Commitments</span>
+            <span class="cockpit-pill ${pendingBills.length > 0 ? 'warn' : 'pos'}">${unpaidExpenses}₾ due</span>
+        </div>
+        <div class="cockpit-main-row">
+            <span class="cockpit-main-val">${pendingBills.length > 0 ? `${pendingBills.length} unpaid` : 'All paid ✓'}</span>
+            <span class="cockpit-sub-val">${allExps.length} total items</span>
+        </div>
+        <div class="cockpit-sub-link" onclick="event.stopPropagation(); openMonthPage('LongTerm');" title="Open Long Term Plans">
+            <span>🎯 Long-Term (${ltDoneRate}%)</span>
+            <strong>${doneLTCost}₾ / ${totalLTCost}₾</strong>
+        </div>
+        ${subRowHtml}
     </div>`;
+
+    // --- Optional Collapsible 12-Month Cashflow Mini-Chart ---
+    let chartEl = document.getElementById('topStatsCashflowChart');
+    if (chartEl) {
+        if (state.settings && state.settings.hideTopChart) {
+            chartEl.style.display = 'none';
+            chartEl.innerHTML = '';
+        } else {
+            chartEl.style.display = 'block';
+            if (!state.years[currentYear]) generateYear(currentYear);
+            let ySal = state.years[currentYear].yearlySalary ?? 2000;
+            let monthSeries = months.map((m, idx) => {
+                let md = state.years[currentYear][m] || { salary: null, items: [] };
+                let mSal = md.salary !== null ? md.salary : ySal;
+                let inc = fmt(mSal + md.items.filter(i => i.isIncome).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+                let exp = fmt(md.items.filter(i => !i.isIncome).reduce((s, i) => s + toGEL(i.cost * i.qty, i.currency), 0));
+                return { m, idx, inc, exp, net: fmt(inc - exp) };
+            });
+            let maxVal = Math.max(...monthSeries.map(x => Math.max(x.inc, x.exp)), 1);
+
+            chartEl.innerHTML = `
+            <div class="cashflow-header">
+                <span style="font-weight:700;">📅 ${currentYear} Monthly Cashflow Overview</span>
+                <div class="cockpit-legend">
+                    <span class="cockpit-legend-item"><span class="cockpit-dot" style="background:#10b981;"></span>Income</span>
+                    <span class="cockpit-legend-item"><span class="cockpit-dot" style="background:#e11d48;"></span>Planned Expenses</span>
+                </div>
+            </div>
+            <div class="cashflow-bars-grid">
+                ${monthSeries.map(x => {
+                    let incH = Math.max(3, Math.round((x.inc / maxVal) * 44));
+                    let expH = Math.max(3, Math.round((x.exp / maxVal) * 44));
+                    let isCur = (currentYear === fDate.year && x.idx === fDate.monthIdx);
+                    return `
+                    <div class="cashflow-month-col ${isCur ? 'current' : ''}" onclick="openMonthPage('${x.m}')" title="${x.m} ${currentYear}&#10;Income: ${x.inc}₾&#10;Expenses: ${x.exp}₾&#10;Net: ${x.net >= 0 ? '+' : ''}${x.net}₾">
+                        <div class="cashflow-bar-pair">
+                            <div class="cashflow-bar-inc" style="height:${incH}px;"></div>
+                            <div class="cashflow-bar-exp" style="height:${expH}px;"></div>
+                        </div>
+                        <span class="cashflow-month-lbl">${x.m.slice(0, 3)}</span>
+                    </div>`;
+                }).join('')}
+            </div>`;
+        }
+    }
 }
 
 function renderBoard() {
@@ -781,7 +953,7 @@ function renderExtras() {
     <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
         <button class="btn-secondary" style="padding:4px 8px; font-size:0.82em; background:rgba(33,150,243,0.15); border:1px solid #2196f3; color:var(--text);" onclick="openLoansLedgerModal()">📋 Loans & Ledger</button>
         <button class="btn-secondary" style="padding:4px 8px; font-size:0.82em; background:rgba(156,39,176,0.15); border:1px solid #9c27b0; color:var(--text);" onclick="openLoanModal()">💳 Take Loan</button>
-        <button class="btn-secondary" style="padding:4px 8px; font-size:0.82em; background:rgba(76,175,80,0.2); border:1px solid var(--accent); color:var(--text);" onclick="openDepositModal()">🏦 Deposit</button>
+        <button class="piggy-action-btn piggy-deposit-btn" style="padding:4px 9px; font-size:0.82em;" onclick="openDepositModal()">🏦 Deposit</button>
     </div>
 </div>
 <div style="padding:15px; display:flex; flex-direction:column; gap:12px; flex-grow:1; overflow-y:auto;">
@@ -848,8 +1020,8 @@ function renderExtras() {
                         <div style="font-size:1.35em; font-weight:bold; color:var(--accent); white-space:nowrap;">${fmt(p.balance)}₾</div>
                         <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
                             <input type="text" class="num-input" id="piggyVal-${p.id}" placeholder="₾" style="width:65px;">
-                            <button class="btn-secondary" style="background:#2196f3; color:white; font-weight:bold;" onclick="spendFromPiggy('${p.id}')">🛒 Spend</button>
-                            <button class="btn-secondary" style="background:rgba(76,175,80,0.2); border:1px solid var(--accent); color:var(--text); font-weight:bold;" onclick="openDepositModal(null, '${p.id}')">🏦 Deposit</button>
+                            <button class="piggy-action-btn piggy-spend-btn" onclick="spendFromPiggy('${p.id}')">🛒 Spend</button>
+                            <button class="piggy-action-btn piggy-deposit-btn" onclick="openDepositModal(null, '${p.id}')">🏦 Deposit</button>
                             <button onclick="updatePiggy('${p.id}', 1)">+</button>
                             <button class="btn-danger" onclick="updatePiggy('${p.id}', -1)">-</button>
                             <button class="btn-secondary" style="margin-left:2px;" onclick="togglePiggyEdit('${p.id}')">✏️</button>
@@ -1182,7 +1354,7 @@ function savePiggy(id) {
     b.tag = rawTag ? ensureTagExists(rawTag) : '';
     b.isEditing = false;
     logHistory(id, b.name, 'EDIT', `Updated Vault Settings (Goal: ${b.monthlyPlan || 0}₾/mo for ${b.targetMonths || '?'} mos${b.tag ? `, Tag: ${b.tag}` : ''})`);
-    renderExtras(); autoSave();
+    renderExtras(); renderTopStats(); autoSave();
 }
 function updatePiggy(id, mult) {
     let amt = parseFloat(document.getElementById(`piggyVal-${id}`).value) || 0;
@@ -1191,7 +1363,7 @@ function updatePiggy(id, mult) {
         recordState('Update Piggy');
         b.balance = fmt(b.balance + (amt * mult));
         logHistory(id, b.name, 'ADJUST', `${mult > 0 ? 'Added' : 'Removed'} ${amt}₾`);
-        renderExtras(); autoSave();
+        renderExtras(); renderTopStats(); autoSave();
     }
 }
 
@@ -1405,6 +1577,7 @@ function markLoanPaid(id, isPaid) {
     loan.paidDate = isPaid ? Date.now() : null;
     logHistory(loan.id, loan.name, 'LOAN', isPaid ? `Marked loan as Paid Out (${loan.amount}₾)` : `Reactivated loan (${loan.amount}₾)`);
     renderLoansList();
+    renderTopStats();
     autoSave();
 }
 
@@ -1416,6 +1589,7 @@ function deleteLoan(id) {
         logHistory(loan.id, loan.name, 'DELETE', `Deleted loan of ${loan.amount}₾`);
         state.loans = state.loans.filter(l => l.id !== id);
         renderLoansList();
+        renderTopStats();
         autoSave();
     }
 }
@@ -1552,7 +1726,7 @@ function deletePiggy(id) {
         let b = state.piggyBanks.find(p => p.id === id);
         logHistory(id, b.name, 'DELETE', `Deleted Piggy Bank`);
         state.piggyBanks = state.piggyBanks.filter(p => p.id !== id);
-        renderExtras(); autoSave();
+        renderExtras(); renderTopStats(); autoSave();
     }
 }
 
@@ -2077,7 +2251,20 @@ function selectAnalyticsPreset(preset) {
     let mFromObj = document.getElementById('aMonthFrom');
     let mToObj = document.getElementById('aMonthTo');
 
-    if (preset === 'this_year') {
+    if (preset === 'this_month') {
+        let fDate = getFinancialDate();
+        if (!state.years[fDate.year]) generateYear(fDate.year);
+        let years = Object.keys(state.years).sort();
+        let ySelHtml = years.map(y => `<option value="${y}">${y}</option>`).join('');
+        yFromObj.innerHTML = ySelHtml;
+        yToObj.innerHTML = ySelHtml;
+        yFromObj.value = fDate.year;
+        yToObj.value = fDate.year;
+        mFromObj.value = fDate.monthIdx.toString();
+        mToObj.value = fDate.monthIdx.toString();
+        let limitCb = document.getElementById('aUpToCurrent');
+        if (limitCb) limitCb.checked = false;
+    } else if (preset === 'this_year') {
         yFromObj.value = currentYear;
         yToObj.value = currentYear;
         mFromObj.value = "0";
